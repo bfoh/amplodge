@@ -1322,6 +1322,14 @@ export function BookingsPage() {
                               Online
                             </span>
                           )}
+                          {booking.source === 'beddilo' && (
+                            <span
+                              className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-teal-50 text-teal-700 ring-1 ring-teal-200"
+                              title="Booked on Beddilo. Cancelling it here cancels it on Beddilo too."
+                            >
+                              Beddilo
+                            </span>
+                          )}
                         </div>
                         {booking.guestEmail && (
                           <p className="text-sm text-muted-foreground">{booking.guestEmail}</p>

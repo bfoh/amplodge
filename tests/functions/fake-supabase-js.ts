@@ -42,16 +42,19 @@ class Query {
 
   select() { return this }
   insert(row: any) { this.op = 'insert'; this.payload = row; return this }
-  /** Insert, or merge into the row with the same id. */
-  upsert(row: Row) {
+  /** Insert, or merge into the row with the same id (or the `onConflict` column). */
+  upsert(row: Row, opts: { onConflict?: string } = {}) {
+    const key = opts.onConflict ?? 'id'
     const rows = (tables[this.table] ||= [])
-    const existing = rows.find((r) => r.id === row.id)
-    if (existing) { this.op = 'update'; this.payload = row; this.filters.push((r) => r.id === row.id); return this }
+    const existing = rows.find((r) => r[key] !== undefined && r[key] === row[key])
+    if (existing) { this.op = 'update'; this.payload = row; this.filters.push((r) => r[key] === row[key]); return this }
     return this.insert(row)
   }
   update(values: Row) { this.op = 'update'; this.payload = values; return this }
   delete() { this.op = 'delete'; return this }
   eq(c: string, v: any) { this.filters.push((r) => String(r[c]) === String(v)); return this }
+  /** IS NULL / IS value (PostgREST `is`). */
+  is(c: string, v: any) { this.filters.push((r) => (v === null ? r[c] == null : r[c] === v)); return this }
   neq(c: string, v: any) { this.filters.push((r) => String(r[c]) !== String(v)); return this }
   in(c: string, vs: any[]) { const set = vs.map(String); this.filters.push((r) => set.includes(String(r[c]))); return this }
   lt(c: string, v: any) { this.filters.push((r) => String(r[c]) < String(v)); return this }

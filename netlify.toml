@@ -2,6 +2,10 @@
   schedule = "*/30 * * * *"
 
 # Check-out morning SMS, 07:30 Ghana time (GMT). Switched on in Settings → Door locks.
+# Beddilo: bookings in, cancellations and the calendar out (off until BEDDILO_API_KEY is set).
+[functions.beddilo-sync]
+  schedule = "*/5 * * * *"
+
 [functions.key-card-checkout-sms]
   schedule = "30 7 * * *"
 
