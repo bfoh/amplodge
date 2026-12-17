@@ -53,9 +53,10 @@ Beddilo's API: https://gh-hostels.com/developers/connect
    - `BEDDILO_API_KEY` = the key
    - `BEDDILO_WEBHOOK_SECRET` = the signing secret
    - `BEDDILO_API_URL` only to point at another Beddilo (defaults to gh-hostels.com)
-4. **Check:** an admin can run the sync by hand and read its report:
-   `POST /.netlify/functions/beddilo-sync` with their sign-in token. Beddilo lists
-   every calendar change under Settings → Integrations.
+4. **Check:** Netlify doesn't let a scheduled function be called by URL on the
+   live site (it answers 403), so wait for the next 5-minute run and read its
+   report in Netlify's function log for beddilo-sync. Beddilo lists every
+   calendar change under Settings → Integrations.
 5. **Test** with one real booking far ahead on Beddilo (pay at the lodge): it
    should appear on Bookings with the Beddilo badge within seconds, and show as
    received on Beddilo. Cancel it here; it should be cancelled on Beddilo within
