@@ -5,7 +5,7 @@ listing in step with this system, so the front desk works only here:
 
 | What | Direction | When |
 |---|---|---|
-| Rooms free each night, next 12 months | AMP → Beddilo | every 5 minutes (changed nights only; everything once a day) and straight after a Beddilo booking |
+| Rooms free each night, next 12 months | AMP → Beddilo | every 5 minutes and straight after a Beddilo booking: each run reads back Beddilo's calendar and sends only the nights that differ |
 | Nightly price (`room_types.base_price`) | AMP → Beddilo | with the rooms free |
 | A Beddilo booking | Beddilo → AMP | within seconds by webhook, or at the next 5-minute run |
 | A cancellation on Beddilo | Beddilo → AMP | the same way (a guest already checked in here is kept) |

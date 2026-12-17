@@ -11,7 +11,7 @@
 import { createHmac } from 'node:crypto'
 import { createClient, tables, uuidTables, writes } from './fake-supabase-js'
 import {
-  addDays, beddiloApi, buildCalendar, calendarUpdates, chunkUpdates, connect, importBooking, matchRoomTypes, sync, today,
+  addDays, beddiloApi, buildCalendar, calendarUpdates, chunkUpdates, connect, importBooking, matchRoomTypes, pushCalendar, sync, today,
 } from '../../netlify/functions/_lib/beddilo.js'
 import { buildCatalog } from '../../netlify/functions/_lib/room-catalog.js'
 import { handler as webhook } from '../../netlify/functions/beddilo-webhook.js'
@@ -46,7 +46,15 @@ const bed = {
   puts: [] as any[][],
   acks: [] as string[],
   cancels: [] as string[],
+  reads: 0,
   clock: 0,
+}
+/** As Beddilo does on a cancellation: one room back on each night of the stay. */
+function giveBack(b: Booking) {
+  for (let d = b.check_in; d < b.check_out; d = addDays(d, 1)) {
+    const night = bed.calendar.get(`${b.room_type.id}|${d}`)
+    if (night) night.units += 1
+  }
 }
 const stamp = () => new Date(Date.UTC(2030, 0, 1) + ++bed.clock * 1000).toISOString()
 const json = (status: number, body: any) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -84,8 +92,28 @@ async function fakeBeddilo(url: string, init: any = {}) {
   if (method === 'POST' && (m = path.match(/^\/bookings\/([^/]+)\/cancel$/))) {
     const b = find(decodeURIComponent(m[1]))!
     if (!['pending_payment', 'pending_confirmation', 'confirmed', 'cancelled'].includes(b.status)) return fail(409, 'cannot_cancel', 'started')
-    if (b.status !== 'cancelled') { b.status = 'cancelled'; b.cancellation_reason = body.reason; b.updated_at = stamp(); bed.cancels.push(b.reference) }
+    if (b.status !== 'cancelled') {
+      b.status = 'cancelled'; b.cancellation_reason = body.reason; b.updated_at = stamp(); bed.cancels.push(b.reference)
+      giveBack(b)
+    }
     return json(200, { data: b })
+  }
+  if (method === 'GET' && path === '/availability') {
+    const from = u.searchParams.get('from')!, to = u.searchParams.get('to')!
+    let n = 0
+    for (let d = from; d <= to; d = addDays(d, 1)) n++
+    if (n > 400) return fail(400, 'invalid_query', 'at most 400 nights')
+    bed.reads++
+    return json(200, {
+      data: bed.types.map((t) => {
+        const days = []
+        for (let d = from; d <= to; d = addDays(d, 1)) {
+          const night = bed.calendar.get(`${t.id}|${d}`)
+          if (night) days.push({ stay_date: d, units_available: night.units, price: night.price, closed: false, min_stay: null })
+        }
+        return { room_type: { id: t.id, code: t.code, name: t.name }, days }
+      }),
+    })
   }
   if (method === 'PUT' && path === '/availability') {
     const updates = body.updates
@@ -270,6 +298,9 @@ async function main() {
   ampBooking(b1.id)!.status = 'cancelled'
   report = await sync(db, api, { now: later(40 * 60_000) })
   check('cancelled here: cancelled on Beddilo', [report.cancellations_sent, b1.status, b1.cancellation_reason], [['BK-T1'], 'cancelled', 'Cancelled at AMP Lodge'])
+  // Beddilo gives the room back itself on the cancellation; the same run reads
+  // its calendar back and puts the count right (found live on 2026-12-17: 8 of 7).
+  check('…and its nights show the rooms really free here, not one too many', [bedNight('bt-std', D(9))?.units, bedNight('bt-std', D(10))?.units], [1, 2])
   report = await sync(db, api, { now: later(45 * 60_000) })
   check('…once', [report.cancellations_sent, bed.cancels], [[], ['BK-T1']])
 
@@ -277,8 +308,14 @@ async function main() {
   const a5 = ampBooking(b5.id)!
   tables.bookings = tables.bookings.filter((b) => b !== a5)
   tables.beddilo_links.find((l) => l.beddilo_booking_id === b5.id)!.booking_id = null // on delete set null
+  // As happened live: the calendar goes first (a webhook's push), showing the
+  // room free again; then the run sends the cancellation, and Beddilo gives
+  // the room back a second time on its own.
+  await pushCalendar(db, api, livePairs)
+  check('the freed Family room shows on Beddilo', bedNight('bt-fam', D(61))?.units, 1)
   report = await sync(db, api, { now: later(50 * 60_000) })
   check('deleted here: cancelled on Beddilo', [report.cancellations_sent, b5.status], [['BK-T5'], 'cancelled'])
+  check('…with the Family room counted once', bedNight('bt-fam', D(61))?.units, 1)
 
   // --- A guest already checked in here: a Beddilo cancellation doesn't throw them out.
   const b6 = beddiloBooking({ check_in: D(19), check_out: D(21) })
@@ -288,9 +325,11 @@ async function main() {
   res = await deliver('booking.cancelled', b6.id)
   check('checked in here: kept, though cancelled on Beddilo', [res.body.outcome, ampBooking(b6.id)?.status], ['kept', 'checked-in'])
 
-  // --- Once a day the whole calendar is sent again.
-  report = await sync(db, api, { now: later(25 * 60 * 60_000) })
-  check('after a day: the whole calendar again', report.calendar?.nights_sent, 730)
+  // --- Whatever moved Beddilo's calendar, the next run puts it right, and only those nights.
+  bed.calendar.get(`bt-std|${D(200)}`)!.units = 9
+  bed.calendar.delete(`bt-fam|${D(300)}`)
+  report = await sync(db, api, { now: later(60 * 60_000) })
+  check('drift on Beddilo is put right: just the nights that differ', [report.calendar, bedNight('bt-std', D(200)), bedNight('bt-fam', D(300))], [{ nights_sent: 2, updates: 2 }, { units: 2, price: 35000 }, { units: 1, price: 70000 }])
 
   // --- The webhook refuses what Beddilo didn't sign.
   res = await deliver('booking.created', b6.id, 'sha256=0000')

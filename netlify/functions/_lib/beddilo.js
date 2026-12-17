@@ -4,8 +4,10 @@
  *
  *  - Calendar: for each room type listed on Beddilo, the rooms free each night
  *    for the next year and the nightly price, worked out exactly as the website
- *    does (_lib/room-catalog.js). Only nights that changed since the last
- *    successful send are sent, plus everything once a day.
+ *    does (_lib/room-catalog.js). Each run reads back the calendar Beddilo holds
+ *    and sends only the nights that differ, so anything that moved it (Beddilo
+ *    takes a room for a booking and gives one back on a cancellation, on its
+ *    own) is put right within five minutes.
  *  - Bookings: a confirmed Beddilo booking is booked into a free room of the
  *    matching type here (source 'beddilo'), then acknowledged on Beddilo with
  *    the room. If no room is free it is left unacknowledged, and Beddilo alerts
@@ -26,8 +28,6 @@ import { ACTIVE_BOOKING_STATUSES, busyRoomIds, ensureRoomMirror, freeRooms, load
 export const DEFAULT_API = 'https://gh-hostels.com/api/connect/v1'
 /** Nights sent ahead, from today. */
 export const HORIZON_DAYS = 365
-/** Send the whole calendar again after this long, whatever changed. */
-const FULL_PUSH_MS = 24 * 60 * 60 * 1000
 const MAX_UPDATES = 100
 const MAX_NIGHTS = 5000
 /** Beddilo statuses that are a stay to book here. */
@@ -104,6 +104,7 @@ export function beddiloApi(config, fetchImpl = globalThis.fetch) {
     acknowledge: (r, externalRef) => call('POST', `/bookings/${ref(r)}/acknowledge`, { external_ref: externalRef }),
     cancel: (r, reason) => call('POST', `/bookings/${ref(r)}/cancel`, { reason }),
     putAvailability: (updates) => call('PUT', '/availability', { updates }),
+    availability: (query) => call('GET', `/availability?${new URLSearchParams(query)}`),
   }
 }
 
@@ -168,9 +169,9 @@ export function buildCalendar(pairs, bookings, held, start, days = HORIZON_DAYS)
 }
 
 /**
- * The PUT /availability updates that bring Beddilo from `previous` (the last
- * calendar sent, `{ start, nights }`, or null) to `nights` from `start`:
- * only changed nights, in ranges of equal value.
+ * The PUT /availability updates that bring Beddilo from `previous` (the
+ * calendar it holds, `{ start, nights }` in the same form, or null) to
+ * `nights` from `start`: only nights that differ, in ranges of equal value.
  */
 export function calendarUpdates(nights, start, previous) {
   const updates = []
@@ -437,7 +438,30 @@ async function unacknowledged(api) {
   return data?.bookings ?? []
 }
 
-/** Sends the calendar's changed nights (or all of it, once a day). */
+/**
+ * The calendar Beddilo holds for the matched room types over the horizon,
+ * in buildCalendar's form ("units|pesewas"; a night it doesn't have is missing).
+ */
+export async function heldCalendar(api, pairs, start, days = HORIZON_DAYS) {
+  if (!pairs.length) return { start, nights: {} }
+  const data = await api.availability({ from: start, to: addDays(start, days - 1) })
+  const wanted = new Set(pairs.map((p) => p.beddilo.id))
+  const nights = {}
+  for (const entry of data || []) {
+    const id = entry?.room_type?.id
+    if (!wanted.has(id)) continue
+    const row = new Array(days)
+    for (const d of entry.days || []) {
+      const i = daysBetween(start, day(d.stay_date))
+      if (i < 0 || i >= days) continue
+      row[i] = `${d.units_available ?? ''}|${d.price ?? ''}`
+    }
+    nights[id] = row
+  }
+  return { start, nights }
+}
+
+/** Sends the nights where Beddilo's calendar differs from this system's. */
 export async function pushCalendar(supabase, api, pairs, { now = new Date(), waiting } = {}) {
   const start = today(now)
   const end = addDays(start, HORIZON_DAYS)
@@ -466,12 +490,8 @@ export async function pushCalendar(supabase, api, pairs, { now = new Date(), wai
   }
 
   const nights = buildCalendar(pairs, bookings, held, start)
-  const previous = await readState(supabase, 'calendar')
-  const fresh = previous && now.getTime() - Date.parse(previous.full_at) < FULL_PUSH_MS
-  const updates = calendarUpdates(nights, start, fresh ? previous : null)
+  const updates = calendarUpdates(nights, start, await heldCalendar(api, pairs, start))
   for (const chunk of chunkUpdates(updates)) await api.putAvailability(chunk)
-  // Saved only once every chunk went through, so a failure is retried next run.
-  await writeState(supabase, 'calendar', { start, nights, full_at: fresh ? previous.full_at : now.toISOString() })
   return { nights_sent: updates.reduce((n, u) => n + daysBetween(u.from, u.to) + 1, 0), updates: updates.length }
 }
 
