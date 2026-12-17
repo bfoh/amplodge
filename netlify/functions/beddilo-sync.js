@@ -3,20 +3,38 @@
  * (netlify.toml): takes in Beddilo bookings, sends cancellations made here, and
  * sends the rooms free and prices for the next year. See _lib/beddilo.js.
  *
- * Off until BEDDILO_API_KEY is set on Netlify. An admin can also run it by
- * hand (POST with their sign-in token) to see the report.
+ * Off until BEDDILO_API_KEY is set on Netlify. To run it now, use "Run now"
+ * on the function in Netlify's dashboard; its report is in the function log.
  */
 import { createClient } from '@supabase/supabase-js'
 import { beddiloApi, beddiloConfig, sync } from './_lib/beddilo.js'
-import { handleCors, jsonResponse, requireCron } from './_lib/auth.js'
+import { handleCors, jsonResponse, requireAdmin } from './_lib/auth.js'
+
+/**
+ * True for Netlify's scheduler. It sends a JSON body with `next_run` (no
+ * special header), and Netlify refuses to run a scheduled function from a URL
+ * on the live site, so only the scheduler (or `netlify functions:invoke` /
+ * the dashboard's "Run now") gets here without a sign-in.
+ */
+function fromScheduler(event) {
+  if (event.headers?.['x-netlify-cron'] || event.headers?.['X-Netlify-Cron']) return true
+  try {
+    const raw = event.isBase64Encoded ? Buffer.from(event.body || '', 'base64').toString('utf8') : event.body || ''
+    return typeof JSON.parse(raw)?.next_run === 'string'
+  } catch {
+    return false
+  }
+}
 
 export const handler = async (event) => {
   const cors = handleCors(event)
   if (cors) return cors
-  try {
-    await requireCron(event)
-  } catch (e) {
-    return jsonResponse(e.status || 401, e.body || { error: 'Unauthorized' })
+  if (!fromScheduler(event)) {
+    try {
+      await requireAdmin(event)
+    } catch (e) {
+      return jsonResponse(e.status || 401, e.body || { error: 'Unauthorized' })
+    }
   }
 
   const config = beddiloConfig()

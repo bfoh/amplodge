@@ -300,7 +300,8 @@ async function main() {
   check('other events are answered and ignored', [ignored.statusCode, JSON.parse(ignored.body).ignored], [200, 'enquiry.created'])
 
   // --- The scheduled function: off without a key, otherwise runs.
-  const cron = { httpMethod: 'POST', headers: { 'x-netlify-cron': '1' } } as any
+  // Netlify's scheduler sends { next_run } and no special header.
+  const cron = { httpMethod: 'POST', headers: {}, body: JSON.stringify({ next_run: '2030-01-01T00:05:00.000Z' }) } as any
   delete process.env.BEDDILO_API_KEY
   check('no key: the scheduled run does nothing', JSON.parse((await syncHandler(cron)).body), { skipped: 'BEDDILO_API_KEY is not set' })
   process.env.BEDDILO_API_KEY = KEY
@@ -308,6 +309,8 @@ async function main() {
   check('with a key: it runs', [ran.statusCode, JSON.parse(ran.body).errors], [200, []])
   const anyone = await syncHandler({ httpMethod: 'POST', headers: {} } as any)
   check('nobody else can run it', anyone.statusCode, 401)
+  const legacy = await syncHandler({ httpMethod: 'POST', headers: { 'x-netlify-cron': '1' } } as any)
+  check('…and the x-netlify-cron header still works', legacy.statusCode, 200)
 
   // --- Nothing here was written outside the tables it should touch.
   const touched = [...new Set(writes.map((w) => w.table))].sort()
