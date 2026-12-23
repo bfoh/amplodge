@@ -50,6 +50,7 @@ export function CheckOutPaymentFields({
                         id="checkout-amount"
                         type="number"
                         min="0"
+                        max={balanceDue}
                         step="0.01"
                         className="w-full h-9 rounded-md border border-amber-300 bg-white px-2 text-sm"
                         value={amount === '' ? String(balanceDue) : amount}
@@ -76,8 +77,8 @@ export function CheckOutPaymentFields({
             {method !== 'not_paid' && collected !== balanceDue && (
                 <p className="text-xs text-amber-700">
                     {collected < balanceDue
-                        ? `Leaves ${formatCurrencySync(balanceDue - collected, currency)} outstanding.`
-                        : `${formatCurrencySync(collected - balanceDue, currency)} more than the balance due.`}
+                        ? `Leaves ${formatCurrencySync(balanceDue - collected, currency)} not collected.`
+                        : `Only ${formatCurrencySync(balanceDue, currency)} is due and will be recorded. Give ${formatCurrencySync(collected - balanceDue, currency)} change.`}
                 </p>
             )}
         </div>
@@ -92,7 +93,9 @@ export function buildCheckOutPayment(
 ): CheckOutPayment {
     if (balanceDue <= 0 || method === 'not_paid') return { amount: 0, method }
     return {
-        amount: amount === '' ? balanceDue : Math.max(0, parseFloat(amount) || 0),
+        // Give change for the rest: recording more than is owed puts money
+        // against a name that is not in the till.
+        amount: amount === '' ? balanceDue : Math.min(balanceDue, Math.max(0, parseFloat(amount) || 0)),
         method,
     }
 }

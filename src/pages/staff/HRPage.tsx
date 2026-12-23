@@ -1,3 +1,4 @@
+import { CollectedByMethod } from '@/components/CollectedByMethod'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { format, parseISO } from 'date-fns'
@@ -2210,24 +2211,6 @@ function StaffRevenueRow({
             {!result ? (
               <div className="flex items-center gap-2 py-3 text-muted-foreground text-xs"><Loader2 className="w-3 h-3 animate-spin" /> Preparing details…</div>
             ) : (() => {
-              const payMethods = [
-                { key: 'cash',         label: '💵 Cash',         color: '#10b981' },
-                { key: 'mobile_money', label: '📱 Mobile Money', color: '#3b82f6' },
-                { key: 'card',         label: '💳 Card',          color: '#8b5cf6' },
-                { key: 'not_paid',     label: '⏳ Not Paid',      color: '#f59e0b' },
-              ]
-              // attributedByMethod already holds what THIS staff member collected
-              // per method, net of any discount — summing paymentSplits here
-              // instead would report the booking's whole figure regardless of
-              // who took the money.
-              const payBreakdown = payMethods.map(m => {
-                let count = 0; let revenue = 0
-                for (const b of bookings) {
-                  const amt = b.attributedByMethod?.[m.key] || 0
-                  if (amt > 0) { count++; revenue += amt }
-                }
-                return { ...m, count, revenue: Math.round(revenue * 100) / 100 }
-              }).filter(m => m.count > 0)
               return (
                 <>
                   {/* Revenue summary */}
@@ -2246,21 +2229,7 @@ function StaffRevenueRow({
                     </div>
                   </div>
 
-                  {/* Payment Method Breakdown */}
-                  {payBreakdown.length > 0 && (
-                    <div className="rounded-xl border bg-card p-3 shadow-sm">
-                      <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">Payment Method Breakdown</p>
-                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                        {payBreakdown.map(m => (
-                          <div key={m.key} className="rounded-lg bg-muted/30 px-3 py-2">
-                            <p className="text-[11px] text-muted-foreground">{m.label}</p>
-                            <p className="text-base font-bold">{m.count} <span className="text-xs font-normal text-muted-foreground">booking{m.count !== 1 ? 's' : ''}</span></p>
-                            <p className="text-xs font-medium" style={{ color: m.color }}>{formatGHS(m.revenue)}</p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <CollectedByMethod byMethod={result.collectedByMethod} total={result.grandRevenue} format={formatGHS} />
 
                   {/* Additional charges category breakdown */}
                   {chargeCatEntries.length > 0 && (
@@ -2467,6 +2436,7 @@ function RevenueReportTab() {
   const [weekOptions] = useState<WeekBounds[]>(() => getPastWeeksBounds(12))
   const [reports, setReports] = useState<WeeklyRevenueReport[]>([])
   const [weekResults, setWeekResults] = useState<Record<string, StaffWeekResult>>({})
+  const [uncollected, setUncollected] = useState(0)
   const [loading, setLoading] = useState(false)
   const [reviewTarget, setReviewTarget] = useState<WeeklyRevenueReport | null>(null)
   const [adminNotes, setAdminNotes] = useState('')
@@ -2475,7 +2445,8 @@ function RevenueReportTab() {
   const loadReports = useCallback(async () => {
     setLoading(true)
     try {
-      const { reports, results } = await getAllStaffReportsForWeek(selectedWeek.weekStart)
+      const { reports, results, uncollected } = await getAllStaffReportsForWeek(selectedWeek.weekStart)
+      setUncollected(uncollected)
       setReports(reports)
       setWeekResults(results)
     } catch (e) {
@@ -2573,6 +2544,13 @@ function RevenueReportTab() {
           </div>
         </div>
       </div>
+
+      {!loading && uncollected > 0 && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+          Guests who checked out this week left <span className="font-semibold">{formatGHS(uncollected)}</span> not
+          collected. It is not counted against any staff member.
+        </p>
+      )}
 
       {/* Staff list */}
       {loading ? (

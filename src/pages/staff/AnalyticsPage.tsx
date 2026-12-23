@@ -29,7 +29,7 @@ import {
 } from 'lucide-react'
 import { usePermissions } from '@/hooks/use-permissions'
 import { analyticsService } from '@/services/analytics-service'
-import { calculateCompanyPeriodRevenue, type StaffRevenueSharedData } from '@/services/revenue-service'
+import { calculateCompanyPeriodRevenue, revenueEntries, type StaffRevenueSharedData } from '@/services/revenue-service'
 import { AnalyticsExportService } from '@/services/analytics-export-service'
 import { bookingEngine } from '@/services/booking-engine'
 import { db, auth, onTableUpdated } from '@/lib/db'
@@ -113,7 +113,6 @@ export function AnalyticsPage() {
   const [selectedYearIdx, setSelectedYearIdx] = useState(0)
   const [isTableExpanded, setIsTableExpanded] = useState(false)
   // Additional Revenue Sources period state
-  const [allChargesRaw, setAllChargesRaw] = useState<any[]>([])
   const [allSalesRaw, setAllSalesRaw] = useState<any[]>([])
   const [allStaff, setAllStaff] = useState<any[]>([])
   // Feeds calculateCompanyPeriodRevenue — the same calculation the staff revenue
@@ -158,7 +157,6 @@ export function AnalyticsPage() {
       )
       
       const allBookings = shared.bookings || []
-      const chargesRaw = shared.chargesRaw || []
       const salesRaw = shared.standaloneSales || []
       const staffRaw = shared.staff || []
 
@@ -168,7 +166,6 @@ export function AnalyticsPage() {
       setRevenueShared(await analyticsService.revenueData(shared))
       
       setAllRevenueBookings(revenueData.bookings || [])
-      setAllChargesRaw(chargesRaw)
       setAllSalesRaw(salesRaw)
       setAllStaff(staffRaw)
       setRevenue(revenueData)
@@ -317,14 +314,15 @@ export function AnalyticsPage() {
   const chargePeriodStartStr = format(chargeActivePeriod.start, 'yyyy-MM-dd')
   const chargePeriodEndStr   = format(chargeActivePeriod.end,   'yyyy-MM-dd')
 
-  const cancelledIds = new Set((revenueShared?.bookings || []).filter(b => b.status === 'cancelled').map(b => b.id))
-  const filteredCharges = allChargesRaw.filter(c => {
-    // A cancelled booking was refunded, extras included.
-    if (cancelledIds.has(c.bookingId || c.booking_id)) return false
-    const cd = (c.createdAt || c.created_at || '').slice(0, 10)
-    if (!cd) return false
-    return cd >= chargePeriodStartStr && cd <= chargePeriodEndStr
-  })
+  // The same entries the staff reports add up: what was taken for each extra,
+  // by whom and when, not simply what was put on a bill.
+  const filteredCharges = !revenueShared ? [] : revenueEntries(chargePeriodStartStr, chargePeriodEndStr, revenueShared)
+    .filter((e) => e.kind === 'charge')
+    .map((e) => ({
+      ...e.source, amount: e.amount, createdAt: e.day, createdBy: e.owner,
+      createdByName: e.owner ? e.source.createdByName || e.source.created_by_name : '',
+      paymentMethod: Object.keys(e.byMethod)[0] || '',
+    }))
   const filteredSales = allSalesRaw.filter((s: any) => {
     const sd = ((s.saleDate || s.sale_date || '') as string).slice(0, 10)
     if (!sd) return false

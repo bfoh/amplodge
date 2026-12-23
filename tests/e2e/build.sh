@@ -10,6 +10,7 @@ ROOT="$(cd "$SP/../.." && pwd)"
   --alias:@/services/sms-service="$SP/stubs.ts" \
   --alias:@/services/task-notification-service="$SP/stubs.ts" \
   --alias:@="$ROOT/src" \
+  --alias:react/jsx-runtime="$SP/jsx-shim.ts" \
   --alias:react="$SP/react-shim.ts" \
   --alias:sonner="$SP/toast-shim.ts" \
   --define:import.meta.env.VITE_SUPABASE_URL='"http://x"' \

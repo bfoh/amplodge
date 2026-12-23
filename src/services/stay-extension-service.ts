@@ -1,3 +1,6 @@
+import { addExtensionPayment } from '@/lib/charge-payments'
+import { toCents } from '@/lib/money'
+import { toast } from 'sonner'
 import { db, auth } from '@/lib/db'
 import { bookingChargesService } from './booking-charges-service'
 import { effectiveRoomPrice } from './booking-payment-service'
@@ -280,7 +283,8 @@ class StayExtensionService {
                 quantity: additionalNights,
                 unitPrice: extensionCost / additionalNights,
                 notes: `Extended from ${currentCheckout.toLocaleDateString()} to ${newCheckout.toLocaleDateString()}`,
-                ...(extensionPrimaryMethod ? { paymentMethod: extensionPrimaryMethod } : {}),
+                // Unpaid nights go on the bill, not against whoever extended the stay.
+                paymentMethod: extensionPrimaryMethod || 'pay_later',
                 createdBy: userId
             })
 
@@ -293,6 +297,7 @@ class StayExtensionService {
                     category: 'other',
                     quantity: 1,
                     unitPrice: -Math.abs(discountAmount),
+                    paymentMethod: 'pay_later',
                     notes: `Discount applied during extension. Reason: ${discountReason || 'None'}`,
                     createdBy: userId
                 })
@@ -303,10 +308,15 @@ class StayExtensionService {
             // payment record, so the balance owed at check-out reflects it.
             if (extensionPaidTotal > 0) {
                 try {
-                    await this.recordExtensionPayment(bookingId, extensionPaidTotal)
+                    await this.recordExtensionPayment(bookingId, extensionPaidTotal, {
+                        chargeId: charge?.id || '',
+                        splits: (paymentSplits || []).filter(p => Number(p.amount) > 0),
+                        staffId: userId || '',
+                    })
                     console.log(`[StayExtension] Recorded extension payment of ${extensionPaidTotal}`)
                 } catch (payErr) {
                     console.error('[StayExtension] Failed to record extension payment', payErr)
+                    toast.error('The payment was not saved. Write it down and tell a manager.', { duration: 15000 })
                 }
             }
 
@@ -341,11 +351,18 @@ class StayExtensionService {
      * PAYMENT_EVENTS is deliberately not touched: it holds one event per stage
      * and appending would overwrite the check-in payment already recorded.
      */
-    private async recordExtensionPayment(bookingId: string, amount: number): Promise<void> {
+    private async recordExtensionPayment(
+        bookingId: string,
+        amount: number,
+        taken: { chargeId: string; splits: Array<{ method: string; amount: number }>; staffId: string }
+    ): Promise<void> {
         const booking: any = await db.bookings.get(bookingId)
         if (!booking) throw new Error(`Booking ${bookingId} not found`)
         const specialReq: string = booking.special_requests || booking.specialRequests || ''
-        const specialRequests = setAmountPaid(specialReq, paidSoFar(specialReq) + amount, effectiveRoomPrice(booking))
+        const specialRequests = addExtensionPayment(
+            setAmountPaid(specialReq, paidSoFar(specialReq) + amount, effectiveRoomPrice(booking)),
+            { ...taken, amount: toCents(amount), paidAt: new Date().toISOString() }
+        )
 
         await db.bookings.update(bookingId, { specialRequests })
     }

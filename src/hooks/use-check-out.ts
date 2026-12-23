@@ -1,3 +1,4 @@
+import { chargesOwed } from '@/lib/charge-payments'
 import { useState } from 'react'
 import { db } from '@/lib/db'
 import { toast } from 'sonner'
@@ -60,7 +61,7 @@ export function useCheckOut() {
                 if (collected == null) {
                     const charges = await bookingChargesService
                         .getChargesForBooking(booking.id)
-                    const chargesTotal = (charges as any[]).reduce((sum: number, c: any) => sum + (Number(c.amount) || 0), 0)
+                    const chargesTotal = chargesOwed(charges)
                     collected = outstandingBalance(stored, chargesTotal)
                     method = method || booking.paymentMethod || booking.payment_method || booking.payment?.method || 'cash'
                 }

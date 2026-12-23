@@ -171,7 +171,7 @@ async function scenarioChargesAndInventory() {
 
   await bookingChargesService.addCharge({
     bookingId: booking.id, description: 'Water x2', category: 'minibar',
-    quantity: 2, unitPrice: 10, inventoryId: 'inv-water', createdBy: STAFF_A.id,
+    quantity: 2, unitPrice: 10, paymentMethod: 'cash', inventoryId: 'inv-water', createdBy: STAFF_A.id,
   } as any)
 
   const a = await revenueFor(STAFF_A.id)

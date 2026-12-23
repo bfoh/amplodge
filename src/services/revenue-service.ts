@@ -9,7 +9,8 @@
 import { db } from '@/lib/db'
 import { startOfWeek, endOfWeek, format, subWeeks, addDays, parseISO } from 'date-fns'
 import { effectiveRoomPrice, roomPriceAfterDiscount } from './booking-payment-service'
-import { toCents } from '@/lib/money'
+import { allocateByWeight, toCents } from '@/lib/money'
+import { isOnBill, parseExtensionPayments } from '@/lib/charge-payments'
 import type { StandaloneSale } from '@/types'
 import { CHARGE_CATEGORIES } from './booking-charges-service'
 import { PLACEHOLDER_NAMES, parsePaymentEvents, paidSoFar, allocateRoomRevenue, aggregateMethodTotals, parseGroupData, groupTotalsOf, shareGroupTotals, buildLegacyGroupBatches, type PaymentEvent } from '@/lib/payment-events'
@@ -93,6 +94,8 @@ export interface BookingSummary {
 }
 
 export interface StaffWeekResult {
+  /** Everything taken, by method, across rooms, extras and sales. 'unknown' where none was recorded. */
+  collectedByMethod: Record<string, number>
   bookings: BookingSummary[]
   totalRevenue: number          // room prices only
   additionalRevenue: number     // booking charges total (in-week bookings + orphan charges)
@@ -233,6 +236,23 @@ interface RevenueIndex {
   bookings: BookingFacts[]
   worthById: Map<string, number>
   entries: RevenueEntry[]
+  uncollected: UncollectedBalance[]
+}
+
+/** Check-out began recording what was collected on this day; earlier stays are taken as settled. */
+const CHECKOUT_PAYMENTS_SINCE = '2026-08-23'
+
+/** Left owing: nobody recorded taking this money, so it is on nobody's report. */
+export interface UncollectedBalance {
+  bookingId: string
+  /** The day the guest left. */
+  day: string
+  amount: number
+}
+
+/** Balances of guests who left from `from` to `to` that nobody recorded collecting. */
+export function uncollectedBalances(from: string, to: string, shared: StaffRevenueSharedData): UncollectedBalance[] {
+  return indexRevenue(shared).uncollected.filter((u) => u.day >= from && u.day <= to)
 }
 
 const indexes = new WeakMap<StaffRevenueSharedData, RevenueIndex>()
@@ -274,11 +294,14 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
   }
 
   const cancelled = new Set((shared.bookings || []).filter((b: any) => b.status === 'cancelled').map((b: any) => b.id))
-  const chargesTotal = new Map<string, number>()
+  const chargesOf = new Map<string, any[]>()
   for (const c of (shared.chargesRaw || [])) {
     const id = c.bookingId || c.booking_id || ''
-    chargesTotal.set(id, (chargesTotal.get(id) || 0) + (Number(c.amount) || 0))
+    chargesOf.set(id, [...(chargesOf.get(id) || []), c])
   }
+  const uncollected: UncollectedBalance[] = []
+  const extensionPayments = new Map((shared.bookings || [])
+    .flatMap((b: any) => parseExtensionPayments(b.special_requests || b.specialRequests)).map((p) => [p.chargeId, p]))
 
   const groupShares = legacyGroupShares(shared.bookings || [])
   const batches = buildLegacyGroupBatches(rows)
@@ -324,12 +347,60 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
         legacyPaid = batch && batch.subtotal > 0
           ? toCents((worth / batch.subtotal) * batch.amount)
           : Number(pd.amountPaid) || Number(b.amountPaid ?? b.amount_paid ?? 0) || 0
+        // The running total includes money taken for an extension, which counts
+        // with that extension and not as payment for the room as well.
+        const forExtensions = toCents(parseExtensionPayments(notes).reduce((s, p) => s + p.amount, 0))
+        if (forExtensions > 0) {
+          legacyPaid = Math.max(0, toCents(legacyPaid - forExtensions))
+          legacyStatus = legacyPaid > 0 ? 'part' : 'pending'
+        }
         if (legacyStatus === 'pending' && legacyPaid > 0) legacyStatus = 'part'
       } catch { /* an unreadable record counts as nothing recorded */ }
     }
 
     // Money with no payment record behind it has no date of its own: it goes
     // to the day the stay began, or for a deposit the day it was booked.
+    const charges = chargesOf.get(b.id) || []
+    const extrasTotal = toCents(charges.reduce((s, c) => s + (Number(c.amount) || 0), 0))
+    const taken = toCents(events.reduce((s, e) => s + (Number(e.amount) || 0), 0))
+    const leftOn = hotelDay(b.actualCheckOut || b.actual_check_out || b.checkOut || b.check_out)
+    const balanceRecorded = leftOn > CHECKOUT_PAYMENTS_SINCE
+    const erased = b.status === 'checked-out' && events.length > 0 && events.every((e) => e.stage === 'checkout')
+      && !notes.includes('<!-- GUEST_SNAPSHOT:') && taken < worth && balanceRecorded
+
+    // Extras on the bill belong to whoever collects them, not whoever added
+    // them. A discount on the bill comes off them first, then off the room.
+    const extensionPaid = new Map(parseExtensionPayments(notes).map((p) => [p.chargeId, p]))
+    const onBill = charges.filter((c) => isOnBill(c) || extensionPaid.has(c.id))
+      .map((c) => ({ c, due: toCents((Number(c.amount) || 0) - (extensionPaid.get(c.id)?.amount || 0)) }))
+    const billExtras = toCents(onBill.reduce((s, x) => s + x.due, 0))
+    const price = Math.max(0, toCents(worth + Math.min(0, billExtras)))
+    const atDesk = events.find((e) => e.stage === 'checkout')
+    // An older stay is taken as settled in full, its bill included.
+    const settledBill = b.status === 'checked-out' && !balanceRecorded
+    const billCollected = settledBill ? Math.max(0, billExtras) : atDesk
+      ? Math.min(Math.max(0, billExtras), Number(atDesk.amount) || 0, erased ? Infinity : Math.max(0, toCents(taken - price)))
+      : 0
+    if (billCollected > 0) {
+      const owed = onBill.filter((x) => x.due > 0)
+      const methods = (atDesk?.splits?.length ? atDesk.splits : [{ method: atDesk?.method || fallbackMethod, amount: 1 }])
+        .map((m) => ({ method: normalizePaymentMethod(m.method), amount: Number(m.amount) || 0 }))
+      const collector = resolve(atDesk?.staffId, atDesk?.staffName)
+        || resolve(b.checkOutBy || b.check_out_by, b.checkOutByName || b.check_out_by_name)
+        || resolve(b.checkInBy || b.check_in_by, b.checkInByName || b.check_in_by_name)
+        || resolve(b.createdBy || b.created_by, b.createdByName || b.created_by_name)
+      allocateByWeight(owed.map((x) => x.due), billCollected).forEach((amount, i) => {
+        const byMethod: Record<string, number> = {}
+        allocateByWeight(methods.map((m) => m.amount), amount).forEach((v, k) => {
+          if (v > 0 && methods[k].method) byMethod[methods[k].method] = toCents((byMethod[methods[k].method] || 0) + v)
+        })
+        entries.push({
+          kind: 'charge', bookingId: b.id, owner: collector, day: hotelDay(atDesk?.paidAt) || leftOn,
+          amount, byMethod, category: owed[i].c.category || 'other', source: owed[i].c,
+        })
+      })
+    }
+
     const undated = stayed ? hotelDay(b.checkIn || b.check_in) : hotelDay(b.createdAt || b.created_at)
     const shares = allocateRoomRevenue({
       events: events.map((e) => ({
@@ -337,7 +408,7 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
         method: normalizePaymentMethod(e.method),
         splits: e.splits?.map((x) => ({ method: normalizePaymentMethod(x.method), amount: Number(x.amount) || 0 })),
       })),
-      price: worth,
+      price,
       status: b.status,
       createdBy: resolve(b.createdBy || b.created_by, b.createdByName || b.created_by_name),
       checkInBy: resolve(b.checkInBy || b.check_in_by, b.checkInByName || b.check_in_by_name),
@@ -345,8 +416,14 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
       fallbackMethod,
       legacyPaid,
       legacyStatus,
-      chargesTotal: chargesTotal.get(b.id) || 0,
+      chargesTotal: extrasTotal,
+      balanceRecorded,
+      erasedSince: erased ? String(b.createdAt || b.created_at || '') : undefined,
     })
+    if (b.status === 'checked-out' && balanceRecorded) {
+      const amount = toCents(price - shares.reduce((s, x) => s + x.amount, 0) + Math.max(0, billExtras) - billCollected)
+      if (amount > 0) uncollected.push({ bookingId: b.id, day: leftOn, amount })
+    }
     for (const x of shares) {
       entries.push({
         kind: 'room', bookingId: b.id, owner: resolve(x.staffId, x.staffName),
@@ -355,11 +432,25 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
     }
   }
 
-  // An extra counts on the day it was added, whichever week its stay began in.
+  // An extra paid for when it was added counts then, for whoever added it.
   for (const c of (shared.chargesRaw || [])) {
     const bookingId = c.bookingId || c.booking_id || ''
     if (cancelled.has(bookingId)) continue
     const amount = Number(c.amount) || 0
+    const payment = extensionPayments.get(c.id)
+    if (payment) {
+      const byMethod: Record<string, number> = {}
+      for (const x of payment.splits) {
+        const m = normalizePaymentMethod(x.method)
+        if (m) byMethod[m] = toCents((byMethod[m] || 0) + (Number(x.amount) || 0))
+      }
+      entries.push({
+        kind: 'charge', bookingId, owner: resolve(payment.staffId || c.createdBy || c.created_by, c.createdByName || c.created_by_name),
+        day: hotelDay(payment.paidAt), amount: payment.amount, byMethod, category: c.category || 'other', source: c,
+      })
+      continue
+    }
+    if (isOnBill(c)) continue
     const method = chargeMethod(c)
     entries.push({
       kind: 'charge', bookingId, owner: resolve(c.createdBy || c.created_by, c.createdByName || c.created_by_name),
@@ -377,7 +468,7 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
     })
   }
 
-  const index = { identities, bookings, worthById, entries }
+  const index = { identities, bookings, worthById, entries, uncollected }
   indexes.set(shared, index)
   return index
 }
@@ -483,15 +574,17 @@ export function roomRates(from: string, to: string, shared: StaffRevenueSharedDa
   }
 }
 
-function summariseCharge(c: any): ChargeLineSummary {
+function summariseCharge(e: RevenueEntry): ChargeLineSummary {
+  const c = e.source
   return {
     id: c.id,
     description: c.description || '',
     category: c.category || 'other',
     quantity: Number(c.quantity || 1),
     unitPrice: Number(c.unitPrice || c.unit_price || 0),
-    amount: Number(c.amount || 0),
-    paymentMethod: chargeMethod(c),
+    // What this person took for it, which can be part of its price.
+    amount: e.amount,
+    paymentMethod: Object.keys(e.byMethod)[0] || chargeMethod(c),
     createdAt: c.createdAt || c.created_at || '',
   }
 }
@@ -514,10 +607,10 @@ function resultForOwner(owner: string, from: string, to: string, shared: StaffRe
   const guestMap = new Map((shared.guests || []).map((g: any) => [g.id, g]))
 
   const rooms = new Map<string, RevenueEntry[]>()
-  const charges = new Map<string, any[]>()
+  const charges = new Map<string, RevenueEntry[]>()
   for (const e of mine) {
     if (e.kind === 'room') rooms.set(e.bookingId, [...(rooms.get(e.bookingId) || []), e])
-    if (e.kind === 'charge') charges.set(e.bookingId, [...(charges.get(e.bookingId) || []), e.source])
+    if (e.kind === 'charge') charges.set(e.bookingId, [...(charges.get(e.bookingId) || []), e])
   }
 
   const matched: BookingSummary[] = []
@@ -600,8 +693,20 @@ function resultForOwner(owner: string, from: string, to: string, shared: StaffRe
     if (e.kind === 'charge') chargesByCategory[e.category] = toCents((chargesByCategory[e.category] || 0) + e.amount)
   }
 
+  // Rooms, extras and sales together: the cash line is what this person holds.
+  const collectedByMethod: Record<string, number> = {}
+  for (const e of mine) {
+    let named = 0
+    for (const [m, v] of Object.entries(e.byMethod)) {
+      collectedByMethod[m] = toCents((collectedByMethod[m] || 0) + v)
+      named += v
+    }
+    const rest = toCents(e.amount - named)
+    if (rest !== 0) collectedByMethod.unknown = toCents((collectedByMethod.unknown || 0) + rest)
+  }
+
   return {
-    bookings: matched, totalRevenue, additionalRevenue, standaloneSalesRevenue,
+    collectedByMethod, bookings: matched, totalRevenue, additionalRevenue, standaloneSalesRevenue,
     grandRevenue: toCents(totalRevenue + additionalRevenue + standaloneSalesRevenue),
     bookingCount: matched.length, standaloneSales, chargesByCategory,
     orphanCharges, orphanChargesTotal: toCents(orphanCharges.reduce((s, c) => s + c.amount, 0)),
@@ -986,6 +1091,8 @@ export async function reviewWeekReport(
 }
 
 export interface HRWeekData {
+  /** Left owing by guests who checked out this week. */
+  uncollected: number
   reports: WeeklyRevenueReport[]
   results: Record<string, StaffWeekResult>
 }
@@ -1036,7 +1143,8 @@ export async function getAllStaffReportsForWeek(weekStart: string): Promise<HRWe
   const nobody = resultForOwner('', weekStart, weekEnd, shared)
   if (nobody.grandRevenue !== 0) addLive('', 'Unassigned', nobody)
 
-  return { reports: reports.sort((a, b) => b.totalRevenue - a.totalRevenue), results }
+  const uncollected = toCents(uncollectedBalances(weekStart, weekEnd, shared).reduce((s, u) => s + u.amount, 0))
+  return { reports: reports.sort((a, b) => b.totalRevenue - a.totalRevenue), results, uncollected }
 }
 
 /** Get a staff member's own report history, newest first. */

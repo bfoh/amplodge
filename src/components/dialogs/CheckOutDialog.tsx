@@ -1,3 +1,4 @@
+import { chargesPaid } from '@/lib/charge-payments'
 import { useState, useEffect } from 'react'
 import { format } from 'date-fns'
 import {
@@ -82,7 +83,8 @@ export function CheckOutDialog({
     // for money that had already been written off.
     const roomCost = effectiveRoomPrice(booking)
     const chargesTotal = charges.reduce((sum, c) => sum + (c.amount || 0), 0)
-    const priorAmountPaid = amountPaidOf(booking)
+    // Extras paid when they were added are already with whoever added them.
+    const priorAmountPaid = Math.round((amountPaidOf(booking) + chargesPaid(charges)) * 100) / 100
     const priorPaymentStatus = (() => {
         if (booking.paymentStatus) return booking.paymentStatus
         const sr = booking.special_requests || booking.specialRequests || ''
@@ -93,7 +95,7 @@ export function CheckOutDialog({
         return 'pending'
     })()
     const totalBeforePayment = roomCost + chargesTotal
-    const remainingBalance = Math.max(0, totalBeforePayment - priorAmountPaid)
+    const remainingBalance = Math.max(0, Math.round((totalBeforePayment - priorAmountPaid) * 100) / 100)
 
     // Get values from booking (handle different data shapes)
     const guestName = guest?.name || booking.guestName || 'Guest'

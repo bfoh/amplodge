@@ -259,7 +259,8 @@ class BookingChargesService {
                 unitPrice: data.unitPrice,
                 amount: amount,
                 notes: data.notes || null,
-                paymentMethod: data.paymentMethod || 'cash',
+                // Nobody said it was paid, so it goes on the bill.
+                paymentMethod: data.paymentMethod || 'pay_later',
                 createdBy,
                 createdByName: staffMember?.name || null,
                 createdByUserId: staffMember?.userId || null,

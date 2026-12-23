@@ -9,9 +9,10 @@
  */
 import {
   ALL_TIME, bookingWorths, calculateCompanyPeriodRevenue, calculateStaffWeekResultInternal,
-  hotelDay, revenueByGuest, revenueEntries, roomRates,
+  hotelDay, revenueByGuest, revenueEntries, roomRates, uncollectedBalances,
 } from '@/services/revenue-service'
 import { shareGroupTotals } from '@/lib/payment-events'
+import { addExtensionPayment, chargesOwed, chargesPaid } from '@/lib/charge-payments'
 
 let failures = 0
 const check = (label: string, got: any, want: any) => {
@@ -210,6 +211,44 @@ check('a timestamp near midnight belongs to the hotel day', [hotelDay('2026-08-2
   check('random: a finished stay earns exactly its worth, never more', bad.worth, 0)
   check('random: payment methods add up to the money', bad.methods, 0)
   check('random: every live charge counts exactly once', bad.charges, 0)
+}
+
+// ── What is against a name is what that person was handed ──
+{
+  const W = ['2026-10-05', '2026-10-11']
+  const snap = '<!-- GUEST_SNAPSHOT:{"name":"G"} -->'
+  const oct = (o: any) => stay({ checkIn: '2026-10-05T12:00:00Z', checkOut: '2026-10-08T12:00:00Z', createdAt: '2026-10-05T09:00:00Z', checkOutBy: 'auth-b', ...o })
+  const extra = (o: any) => ({ id: 'c1', bookingId: 'b1', amount: 40.35, category: 'minibar', createdBy: 'row-a', createdAt: '2026-10-06T10:00:00Z', description: 'Water', ...o })
+  const held = (id: string, h: any) => calculateStaffWeekResultInternal(id, W[0], W[1], h).collectedByMethod
+  const owing = (h: any) => uncollectedBalances(W[0], W[1], h).map((u) => u.amount)
+  const paidRoom = ev('booking', 500, 'auth-a', '2026-10-05')
+
+  let h = hotel({ bookings: [oct({ special_requests: snap + events(paidRoom, ev('checkout', 40.35, 'auth-b', '2026-10-08', 'mobile_money')) })], chargesRaw: [extra({ paymentMethod: 'pay_later' })] })
+  check('a pay-later extra is with whoever collected it', [held('auth-a', h), held('auth-b', h)], [{ cash: 500 }, { mobile_money: 40.35 }])
+  h = hotel({ bookings: [oct({ special_requests: snap + events(paidRoom) })], chargesRaw: [extra({ paymentMethod: 'pay_later' })] })
+  check('an extra nobody collected is on nobody', [held('auth-a', h), held('auth-b', h), owing(h)], [{ cash: 500 }, {}, [40.35]])
+  h = hotel({ bookings: [oct({ special_requests: snap + events(paidRoom) })], chargesRaw: [extra({ paymentMethod: 'cash' })] })
+  check('an extra paid when added stays with who added it', [held('auth-a', h), held('auth-b', h), owing(h)], [{ cash: 540.35 }, {}, []])
+  check('and check-out does not ask for it again', [chargesOwed(h.chargesRaw), chargesPaid(h.chargesRaw)], [0, 40.35])
+
+  h = hotel({ bookings: [oct({ special_requests: snap + events(ev('booking', 200, 'auth-a', '2026-10-05'), ev('checkout', 250.5, 'auth-b', '2026-10-08')) })] })
+  check('a short payment at check-out is not made up by staff', [held('auth-a', h), held('auth-b', h), owing(h)], [{ cash: 200 }, { cash: 250.5 }, [49.5]])
+
+  const nights = extra({ amount: 300, category: 'room_extension', description: 'Stay Extension (1 night)', paymentMethod: 'mobile_money' })
+  const part = addExtensionPayment(snap + events(paidRoom), { chargeId: 'c1', amount: 100, splits: [{ method: 'mobile_money', amount: 100 }], staffId: 'auth-a', paidAt: '2026-10-06T10:00:00Z' })
+  h = hotel({ bookings: [oct({ status: 'checked-in', special_requests: part })], chargesRaw: [nights] })
+  check('a part-paid extension counts only what was paid', held('auth-a', h), { cash: 500, mobile_money: 100 })
+  h = hotel({ bookings: [oct({ special_requests: part.replace(events(paidRoom), events(paidRoom, ev('checkout', 200, 'auth-b', '2026-10-08'))) })], chargesRaw: [nights] })
+  check('and the rest is with whoever took it at check-out', [held('auth-a', h), held('auth-b', h), owing(h)], [{ cash: 500, mobile_money: 100 }, { cash: 200 }, []])
+  h = hotel({ bookings: [oct({ status: 'checked-in', special_requests: snap + events(paidRoom) })], chargesRaw: [{ ...nights, paymentMethod: 'pay_later' }] })
+  check('an unpaid extension is on nobody yet', held('auth-a', h), { cash: 500 })
+
+  // Before the fix, check-out wiped the first payment and kept only its own.
+  h = hotel({ bookings: [oct({ special_requests: events(ev('checkout', 40.35, 'auth-b', '2026-10-08')) })], chargesRaw: [extra({ paymentMethod: 'pay_later' })] })
+  check('an erased room payment goes back to who booked it', [total('auth-a', W, h), total('auth-b', W, h)], [500, 40.35])
+  // Stays from before check-out recorded money are taken as settled, extras too.
+  h = hotel({ bookings: [stay({ checkOutBy: 'auth-b', special_requests: events(ev('booking', 500, 'auth-a', '2026-08-15')) })], chargesRaw: [extra({ paymentMethod: 'pay_later', createdAt: '2026-08-18T10:00:00Z' })] })
+  check('an older pay-later extra is not lost', revenueEntries(ALL_TIME.from, ALL_TIME.to, h).filter((e) => e.kind === 'charge').map((e) => [e.owner, e.amount]), [['auth-b', 40.35]])
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)

@@ -1,3 +1,4 @@
+import { chargesOwed } from '@/lib/charge-payments'
 import { useState, useMemo, useEffect } from 'react'
 import { db, auth } from '@/lib/db'
 import { bookingEngine } from '@/services/booking-engine'
@@ -496,7 +497,7 @@ export function GroupManageDialog({
         if (!checkOutMember) return
         let current = true
         bookingChargesService.getChargesForBooking(checkOutMember.id)
-            .then(list => { if (current) setCheckOutCharges(list.reduce((s, c) => s + (Number(c.amount) || 0), 0)) })
+            .then(list => { if (current) setCheckOutCharges(chargesOwed(list)) })
             .catch(() => toast.error('Could not load the bill. Close this window and try again.'))
         return () => { current = false }
     }, [checkOutMember])
@@ -1210,7 +1211,7 @@ export function GroupManageDialog({
                                 </div>
                                 {!!checkOutCharges && (
                                     <div className="flex justify-between text-sm">
-                                        <span className="text-muted-foreground">Extra charges</span>
+                                        <span className="text-muted-foreground">Extras on the bill</span>
                                         <span className="font-medium">{formatCurrencySync(checkOutCharges, currency)}</span>
                                     </div>
                                 )}

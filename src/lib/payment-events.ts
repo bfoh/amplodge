@@ -515,6 +515,14 @@ export interface RoomRevenueInput {
   legacyStatus?: 'full' | 'part' | 'pending'
   /** Extras on the booking. A check-out payment covers these too, and they are counted on their own. */
   chargesTotal?: number
+  /** Check-out has recorded what was collected since then, so a gap is money nobody took. */
+  balanceRecorded?: boolean
+  /**
+   * The booking's earlier payments were erased when it was checked out (fixed
+   * December 2026). The day it was booked. The balance check-out asked for
+   * still shows how much had been paid before: the rest of the bill.
+   */
+  erasedSince?: string
 }
 
 /**
@@ -523,8 +531,9 @@ export interface RoomRevenueInput {
  * Every report adds up these shares, so they are the one place the rules live:
  *  - Money counts when it is collected. A guest still in the house who owes a
  *    balance has not earned the hotel that balance yet.
- *  - A guest who has checked out has settled, so a balance nobody recorded is
- *    credited to whoever handled the departure.
+ *  - Stays that ended before check-out recorded payments are taken as settled,
+ *    and credited to whoever handled the departure. Since then a balance not
+ *    recorded was not collected, and is against nobody's name.
  *  - The shares never add up to more than the room is worth. A check-out
  *    payment that also covered extras counts only its room part here; anything
  *    else over the price (a discount given after paying) reduces every payment
@@ -561,11 +570,17 @@ export function allocateRoomRevenue(input: RoomRevenueInput): RoomRevenueShare[]
       : status === 'part' ? Math.min(price, toCents(input.legacyPaid || 0))
         : 0
     add(createdBy, '', atBooking, '')
-    if (settled) add(settledBy, '', toCents(price - atBooking), '')
+    if (settled && !input.balanceRecorded) add(settledBy, '', toCents(price - atBooking), '')
     return shares
   }
 
   let amounts = events.map((e) => toCents(Number(e.amount)))
+  if (input.erasedSince && settled) {
+    // Check-out only ever asked for what was left, extras first.
+    amounts = amounts.map((a) => Math.min(price, Math.max(0, toCents(a - Math.max(0, input.chargesTotal || 0)))))
+    const before = toCents(price - amounts.reduce((s, a) => s + a, 0))
+    add(createdBy || settledBy, '', before, input.erasedSince)
+  }
   const sum = () => toCents(amounts.reduce((s, a) => s + a, 0))
   const extras = Math.max(0, toCents(input.chargesTotal || 0))
   if (sum() > price && extras > 0) {
@@ -583,7 +598,7 @@ export function allocateRoomRevenue(input: RoomRevenueInput): RoomRevenueShare[]
     const parts = e.splits && e.splits.length > 0 ? e.splits : [{ method: e.method, amount: Number(e.amount) }]
     add(owner, known ? e.staffName || '' : '', amounts[i], e.paidAt || '', parts)
   })
-  if (settled) add(settledBy, '', toCents(price - sum()), '')
+  if (settled && !input.balanceRecorded && !input.erasedSince) add(settledBy, '', toCents(price - sum()), '')
   return shares
 }
 

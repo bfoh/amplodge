@@ -63,7 +63,7 @@ async function chargeEdits() {
   const b = await makeStay()
   const charge = await bookingChargesService.addCharge({
     bookingId: b.id, description: 'Beer x2', category: 'minibar',
-    quantity: 2, unitPrice: 15, inventoryId: 'inv-1', createdBy: A.id,
+    quantity: 2, unitPrice: 15, paymentMethod: 'cash', inventoryId: 'inv-1', createdBy: A.id,
   } as any)
   check('charge revenue after adding 2', money((await revenue()).additionalRevenue), 30)
   check('stock after selling 2', await stock(), 48)
@@ -94,7 +94,7 @@ async function chargesAlwaysNameTheirStaff() {
   // nobody and dropped from the revenue reports.
   await bookingChargesService.addCharge({
     bookingId: b.id, description: 'Beer', category: 'minibar',
-    quantity: 1, unitPrice: 15,
+    quantity: 1, unitPrice: 15, paymentMethod: 'cash',
   } as any)
 
   const rows = await db.bookingCharges.list({})
@@ -117,7 +117,7 @@ async function unknownStaffGetsARow() {
   ;(globalThis as any).__TEST_USER__ = { id: 'auth-newcomer', email: 'newcomer@amp.com', user_metadata: { full_name: 'New Comer' } }
 
   await bookingChargesService.addCharge({
-    bookingId: b.id, description: 'Beer', category: 'minibar', quantity: 1, unitPrice: 15,
+    bookingId: b.id, description: 'Beer', category: 'minibar', quantity: 1, unitPrice: 15, paymentMethod: 'cash',
   } as any)
 
   const staffRows: any[] = await db.staff.list({})

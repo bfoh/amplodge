@@ -1,3 +1,4 @@
+import { chargesPaid } from '@/lib/charge-payments'
 import { hotelSettingsService } from './hotel-settings'
 import { bookingChargesService } from './booking-charges-service'
 import { BookingCharge } from '@/types'
@@ -1166,7 +1167,7 @@ export async function createPreInvoiceData(booking: BookingWithDetails, roomDeta
   const invoiceData = await createInvoiceData(booking, roomDetails)
 
   // Extract payment tracking data from booking or specialRequests
-  const amountPaid = amountPaidOf(booking)
+  const amountPaid = toCents(amountPaidOf(booking) + chargesPaid(await bookingChargesService.getChargesForBooking(booking.id)))
   const paymentStatus: 'full' | 'part' | 'pending' = amountPaid <= 0 ? 'pending'
     : amountPaid >= invoiceData.charges.total ? 'full' : 'part'
 
@@ -1663,6 +1664,8 @@ export async function createGroupInvoiceData(allRooms: BookingWithDetails[], bil
       bookings.map((b: any) => b.id)
     )
 
+    const groupPaid = toCents(totalCollected(bookings as any[]) + chargesPaid([...chargesByBooking.values()].flat()))
+
     const processedBookings = await Promise.all(bookings.map(async (booking) => {
       // Get ADDITIONAL SERVICES (e.g. food, spa) per booking - distinct from "Booking Charges" added at reception?
       // NOTE: "bookingChargesService" returns charges linked to the booking (e.g. minibar)
@@ -1744,7 +1747,7 @@ export async function createGroupInvoiceData(allRooms: BookingWithDetails[], bil
     const stamped = bookings.some((b: any) => (parseGroupData(b.specialRequests || b.special_requests) as any)?.discountShare != null)
     if (discountAmount > 0 && !stamped) {
       const billed = totalRoomsCost + groupChargesTotal - discountAmount
-      const paid = totalCollected(bookings as any[])
+      const paid = groupPaid
       if (paid > 0) roomDiscounts = Math.min(roomDiscounts, Math.max(0, toCents(billed - paid)))
     }
     if (roomDiscounts > 0) {
@@ -1764,7 +1767,7 @@ export async function createGroupInvoiceData(allRooms: BookingWithDetails[], bil
     // invoice billed the full total regardless, so the guest was asked twice
     // for money already taken. Counted once across the group: a deposit
     // stamped onto every room of a batch is one payment, not one per room.
-    const amountPaid = totalCollected(bookings as any[])
+    const amountPaid = groupPaid
     // A discount applied after payment can leave the collected figure above
     // what the stay is now worth; the bill is settled, not in credit.
     const balanceDue = Math.max(0, Math.round((grandTotal - amountPaid) * 100) / 100)

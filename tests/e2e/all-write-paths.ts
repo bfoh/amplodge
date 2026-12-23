@@ -169,7 +169,7 @@ async function extrasOnAStay() {
 
   await bookingChargesService.addCharge({
     bookingId: booking.id, description: 'Water', category: 'minibar',
-    quantity: 2, unitPrice: 10, inventoryId: 'inv',
+    quantity: 2, unitPrice: 10, paymentMethod: 'cash', inventoryId: 'inv',
   } as any)
   await standaloneSalesService.addSale({
     description: 'Coke', category: 'drinks', quantity: 1, unitPrice: 15, amount: 15,
@@ -211,7 +211,7 @@ async function cancelledEarnsNothing() {
   await bookViaForm({ roomId: r.id, roomNumber: r.roomNumber, price: 350, paid: 350, status: 'full' })
   const booking: any = (await db.bookings.listAll())[0]
   await bookingChargesService.addCharge({
-    bookingId: booking.id, description: 'Water', category: 'minibar', quantity: 1, unitPrice: 10,
+    bookingId: booking.id, description: 'Water', category: 'minibar', quantity: 1, unitPrice: 10, paymentMethod: 'cash',
   } as any)
   await db.bookings.update(booking.id, { status: 'cancelled' })
   const c = await company()
@@ -233,7 +233,7 @@ async function onePersonOneRow() {
   // A charge records the staff ROW id; a sale records the AUTH user id. The
   // same person must not appear as two people because of it.
   await bookingChargesService.addCharge({
-    bookingId: booking.id, description: 'Water', category: 'minibar', quantity: 1, unitPrice: 20,
+    bookingId: booking.id, description: 'Water', category: 'minibar', quantity: 1, unitPrice: 20, paymentMethod: 'cash',
   } as any)
   await standaloneSalesService.addSale({
     description: 'Coke', category: 'drinks', quantity: 1, unitPrice: 10, amount: 10,

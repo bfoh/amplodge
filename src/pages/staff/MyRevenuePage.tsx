@@ -4,6 +4,7 @@
  * Visible to all authenticated staff. Data scoped to the current user only.
  */
 
+import { CollectedByMethod } from '@/components/CollectedByMethod'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useEffect, useState, useCallback } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -245,7 +246,7 @@ function PastWeekRow({
                 <Loader2 className="w-4 h-4 animate-spin" />
                 Loading bookings…
               </div>
-            ) : !result || result.bookings.length === 0 ? (
+            ) : !result || (result.bookings.length === 0 && result.grandRevenue === 0) ? (
               <p className="text-sm text-muted-foreground py-2">No bookings found for this week.</p>
             ) : (
               <BookingBreakdown result={result} />
@@ -267,6 +268,10 @@ function BookingBreakdown({ result, onDeleteSale }: { result: StaffWeekResult; o
 
   return (
     <div className="space-y-4">
+      {!onDeleteSale && (
+        <CollectedByMethod byMethod={result.collectedByMethod} total={result.grandRevenue} format={formatGHS} />
+      )}
+
       {/* Charges category summary */}
       {chargeCatEntries.length > 0 && (
         <div className="rounded-xl border bg-orange-50/60 p-3">
@@ -488,6 +493,9 @@ export function MyRevenuePage() {
     }
   }, [userId, currentWeek])
 
+  // The totals at the top need the full week, not just the opened breakdown.
+  useEffect(() => { loadCurrentData() }, [loadCurrentData])
+
   // Real-time refresh when data changes
   useEffect(() => {
     if (!userId || !staffRecord?.name || currentReport?.status !== 'draft') return
@@ -496,21 +504,18 @@ export function MyRevenuePage() {
       try {
         const report = await getOrCreateWeekReport(userId, staffRecord.name, currentWeek)
         setCurrentReport(report)
-        if (currentWeekOpen) {
-          const r = await fetchBookingsForStaffWeek(userId, currentWeek.weekStart, currentWeek.weekEnd)
-          setCurrentResult(r)
-        }
+        setCurrentResult(await fetchBookingsForStaffWeek(userId, currentWeek.weekStart, currentWeek.weekEnd))
       } catch {
         // silently ignore background refresh errors
       }
     }
 
     refresh()
-  }, [userId, staffRecord?.name, currentReport?.status, currentWeek, currentWeekOpen, bookingsUpdate, chargesUpdate, salesUpdate])
+  }, [userId, staffRecord?.name, currentReport?.status, currentWeek, bookingsUpdate, chargesUpdate, salesUpdate])
 
   const handleCurrentWeekOpen = (v: boolean) => {
     setCurrentWeekOpen(v)
-    if (v) loadCurrentData()
+    if (v && !currentResult) loadCurrentData()
   }
 
   const handleSubmit = async () => {
@@ -539,12 +544,19 @@ export function MyRevenuePage() {
       // reload (loadCurrentData) lags because list() is cache-first and the
       // cache only re-warms on page load; the DB delete already succeeded.
       const amt = sale.amount || 0
-      setCurrentResult(prev => prev ? {
-        ...prev,
-        standaloneSales: prev.standaloneSales.filter(s => s.id !== sale.id),
-        standaloneSalesRevenue: prev.standaloneSalesRevenue - amt,
-        grandRevenue: prev.grandRevenue - amt,
-      } : prev)
+      const cents = (n: number) => Math.round(n * 100) / 100
+      setCurrentResult(prev => {
+        if (!prev) return prev
+        const raw = sale.paymentMethod || ''
+        const method = raw in prev.collectedByMethod ? raw : 'unknown'
+        return {
+          ...prev,
+          standaloneSales: prev.standaloneSales.filter(s => s.id !== sale.id),
+          standaloneSalesRevenue: cents(prev.standaloneSalesRevenue - amt),
+          grandRevenue: cents(prev.grandRevenue - amt),
+          collectedByMethod: { ...prev.collectedByMethod, [method]: cents((prev.collectedByMethod[method] || 0) - amt) },
+        }
+      })
     } catch {
       toast.error('Failed to remove sale')
     }
@@ -634,41 +646,9 @@ export function MyRevenuePage() {
             <p className="text-xl font-bold">{currentReport?.bookingCount ?? 0}</p>
           </div>
 
-          {/* Payment method breakdown — shown once bookings are loaded */}
-          {currentWeekOpen && currentResult && currentResult.bookings.length > 0 && (() => {
-            const methods = [
-              { key: 'cash',         label: '💵 Cash',         color: '#10b981' },
-              { key: 'mobile_money', label: '📱 Mobile Money', color: '#3b82f6' },
-              { key: 'card',         label: '💳 Card',          color: '#8b5cf6' },
-              { key: 'not_paid',     label: '⏳ Not Paid',      color: '#f59e0b' },
-            ]
-            // attributedByMethod already holds what this staff member collected
-            // per method, net of any discount — see revenue-service.
-            const counts = methods.map(m => {
-              let count = 0
-              let revenue = 0
-              for (const b of currentResult.bookings) {
-                const amt = b.attributedByMethod?.[m.key] || 0
-                if (amt > 0) { count++; revenue += amt }
-              }
-              return { ...m, count, revenue: Math.round(revenue * 100) / 100 }
-            }).filter(m => m.count > 0)
-            if (!counts.length) return null
-            return (
-              <div className="rounded-xl border bg-card p-4 shadow-sm">
-                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">Payment Method Breakdown</p>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {counts.map(m => (
-                    <div key={m.key} className="rounded-lg bg-muted/30 px-3 py-2">
-                      <p className="text-[11px] text-muted-foreground">{m.label}</p>
-                      <p className="text-base font-bold">{m.count} <span className="text-xs font-normal text-muted-foreground">booking{m.count !== 1 ? 's' : ''}</span></p>
-                      <p className="text-xs font-medium" style={{ color: m.color }}>{formatGHS(m.revenue)}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )
-          })()}
+          {currentResult && (
+            <CollectedByMethod byMethod={currentResult.collectedByMethod} total={currentResult.grandRevenue} format={formatGHS} />
+          )}
 
           {/* Status info */}
           {isSubmitted && (

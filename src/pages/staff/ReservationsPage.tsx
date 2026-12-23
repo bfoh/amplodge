@@ -1,3 +1,4 @@
+import { chargesOwed, chargesPaid } from '@/lib/charge-payments'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useEffect, useMemo, useState, useTransition, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -1084,10 +1085,17 @@ export function ReservationsPage() {
             </div>
           )}
           {checkoutBooking && !checkoutLoading && (() => {
-            const chargesTotal = checkoutCharges.reduce((sum, c) => sum + c.amount, 0)
+            const chargesTotal = chargesOwed(checkoutCharges)
+            const paidExtras = chargesPaid(checkoutCharges)
             const balanceDue = outstandingBalance(checkoutBooking, chargesTotal)
             return (
               <>
+                {paidExtras > 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">Extras already paid when added</span>
+                    <span className="font-medium text-green-700">{formatCurrencySync(paidExtras, currency)}</span>
+                  </div>
+                )}
                 {balanceDue > 0 && (
                   <div className="flex justify-between text-sm">
                     <span className="text-muted-foreground">Balance due</span>
@@ -1115,7 +1123,7 @@ export function ReservationsPage() {
               onClick={() => handleCheckOut(
                 checkOutDialog!,
                 buildCheckOutPayment(
-                  outstandingBalance(checkoutBooking, checkoutCharges.reduce((sum, c) => sum + c.amount, 0)),
+                  outstandingBalance(checkoutBooking, chargesOwed(checkoutCharges)),
                   checkoutAmount,
                   checkoutMethod
                 )

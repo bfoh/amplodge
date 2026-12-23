@@ -650,6 +650,7 @@ async function toolAddCharge(args: any, staffCtx: StaffCtx): Promise<ToolResult>
       category: normalizeCategory(args.category),
       quantity: 1,
       unitPrice: Number(args.amount),
+      paymentMethod: 'pay_later', // it goes on the bill; nobody has taken the money yet
       createdBy: staffCtx.staffId, // booking_charges.created_by FKs to staff.id, not auth user id
     })
     return { ok: true, humanSummary: `Added a GH₵${args.amount} charge ("${args.description}") to ${guest?.name || 'the guest'}'s bill.` }
@@ -669,6 +670,7 @@ async function toolApplyDiscount(args: any, staffCtx: StaffCtx): Promise<ToolRes
       category: 'other',
       quantity: 1,
       unitPrice: -Math.abs(Number(args.amount)),
+      paymentMethod: 'pay_later',
       createdBy: staffCtx.staffId, // booking_charges.created_by FKs to staff.id, not auth user id
     })
     return { ok: true, humanSummary: `Applied a GH₵${args.amount} discount to ${guest?.name || 'the guest'}'s bill.` }

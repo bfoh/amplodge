@@ -55,7 +55,7 @@ export function GuestChargesDialog({
     const [category, setCategory] = useState<ChargeCategory>('food_beverage')
     const [quantity, setQuantity] = useState(1)
     const [unitPrice, setUnitPrice] = useState(0)
-    const [paymentMethod, setPaymentMethod] = useState<'cash' | 'mobile_money' | 'card' | 'pay_later'>('cash')
+    const [paymentMethod, setPaymentMethod] = useState<'' | 'cash' | 'mobile_money' | 'card' | 'pay_later'>('')
     const [notes, setNotes] = useState('')
     const [inventoryId, setInventoryId] = useState<string>('')
 
@@ -94,7 +94,7 @@ export function GuestChargesDialog({
         setCategory('food_beverage')
         setQuantity(1)
         setUnitPrice(0)
-        setPaymentMethod('cash')
+        setPaymentMethod('')
         setNotes('')
         setInventoryId('')
         setEditingChargeId(null)
@@ -130,6 +130,10 @@ export function GuestChargesDialog({
         }
         if (unitPrice < 0) {
             toast.error('Please enter a valid price')
+            return
+        }
+        if (!paymentMethod) {
+            toast.error('Has the guest paid? Choose how, or Pay Later.')
             return
         }
 
@@ -188,6 +192,7 @@ export function GuestChargesDialog({
             ? [...cart, { id: 'current', inventoryId: inventoryId || undefined, description: description.trim(), category, quantity, unitPrice }]
             : cart
         if (staged.length === 0) { toast.error('Add at least one item'); return }
+        if (!paymentMethod) { toast.error('Has the guest paid? Choose how, or Pay Later.'); return }
 
         setSubmitting(true)
         const bookingId = booking.remoteId || booking.id
@@ -424,15 +429,15 @@ export function GuestChargesDialog({
                                         </div>
 
                                         <div>
-                                            <Label>Payment Method</Label>
+                                            <Label>Has the guest paid?</Label>
                                             <Select value={paymentMethod} onValueChange={(v) => setPaymentMethod(v as 'cash' | 'mobile_money' | 'card' | 'pay_later')}>
                                                 <SelectTrigger>
-                                                    <SelectValue />
+                                                    <SelectValue placeholder="Choose one" />
                                                 </SelectTrigger>
                                                 <SelectContent>
-                                                    <SelectItem value="cash">💵 Cash</SelectItem>
-                                                    <SelectItem value="mobile_money">📱 Mobile Money</SelectItem>
-                                                    <SelectItem value="card">💳 Card</SelectItem>
+                                                    <SelectItem value="cash">💵 Paid now: Cash</SelectItem>
+                                                    <SelectItem value="mobile_money">📱 Paid now: Mobile Money</SelectItem>
+                                                    <SelectItem value="card">💳 Paid now: Card</SelectItem>
                                                     <SelectItem value="pay_later">⏳ Pay Later (add to folio)</SelectItem>
                                                 </SelectContent>
                                             </Select>
