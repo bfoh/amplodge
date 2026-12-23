@@ -45,27 +45,27 @@ export class AnalyticsExportService {
         pdf.setFont('helvetica', 'normal')
         
         // Total Revenue
-        pdf.text(`Total Revenue: $${(revenue.totalRevenue || 0).toLocaleString()}`, 20, yPosition)
+        pdf.text(`Total Revenue: GHS ${(revenue.totalRevenue || 0).toLocaleString()}`, 20, yPosition)
         yPosition += 6
         
         // Revenue by Period
         pdf.text('Revenue by Period:', 20, yPosition)
         yPosition += 6
-        pdf.text(`  This Week: $${(revenue.revenueByPeriod.thisWeek || 0).toLocaleString()}`, 25, yPosition)
+        pdf.text(`  This Week: GHS ${(revenue.revenueByPeriod.thisWeek || 0).toLocaleString()}`, 25, yPosition)
         yPosition += 5
-        pdf.text(`  This Month: $${(revenue.revenueByPeriod.thisMonth || 0).toLocaleString()}`, 25, yPosition)
+        pdf.text(`  This Month: GHS ${(revenue.revenueByPeriod.thisMonth || 0).toLocaleString()}`, 25, yPosition)
         yPosition += 5
-        pdf.text(`  This Year: $${(revenue.revenueByPeriod.thisYear || 0).toLocaleString()}`, 25, yPosition)
+        pdf.text(`  This Year: GHS ${(revenue.revenueByPeriod.thisYear || 0).toLocaleString()}`, 25, yPosition)
         yPosition += 5
-        pdf.text(`  Last Month: $${(revenue.revenueByPeriod.lastMonth || 0).toLocaleString()}`, 25, yPosition)
+        pdf.text(`  Last Month: GHS ${(revenue.revenueByPeriod.lastMonth || 0).toLocaleString()}`, 25, yPosition)
         yPosition += 8
         
         // Revenue by Source
         pdf.text('Revenue by Source:', 20, yPosition)
         yPosition += 6
-        pdf.text(`  Online: $${(revenue.revenueBySource.online || 0).toLocaleString()}`, 25, yPosition)
+        pdf.text(`  Online: GHS ${(revenue.revenueBySource.online || 0).toLocaleString()}`, 25, yPosition)
         yPosition += 5
-        pdf.text(`  Reception: $${(revenue.revenueBySource.reception || 0).toLocaleString()}`, 25, yPosition)
+        pdf.text(`  Reception: GHS ${(revenue.revenueBySource.reception || 0).toLocaleString()}`, 25, yPosition)
         yPosition += 10
       }
       
@@ -107,7 +107,7 @@ export class AnalyticsExportService {
         yPosition += 6
         pdf.text(`Repeat Rate: ${guests.repeatGuestRate || 0}%`, 20, yPosition)
         yPosition += 6
-        pdf.text(`Average Lifetime Value: $${(guests.guestLifetimeValue.average || 0).toLocaleString()}`, 20, yPosition)
+        pdf.text(`Average Lifetime Value: GHS ${(guests.guestLifetimeValue.average || 0).toLocaleString()}`, 20, yPosition)
         yPosition += 10
       }
       
@@ -121,9 +121,9 @@ export class AnalyticsExportService {
         pdf.setFontSize(10)
         pdf.setFont('helvetica', 'normal')
         
-        pdf.text(`Average Daily Rate: $${performance.adr || 0}`, 20, yPosition)
+        pdf.text(`Average Daily Rate: GHS ${performance.adr || 0}`, 20, yPosition)
         yPosition += 6
-        pdf.text(`RevPAR: $${performance.revPAR || 0}`, 20, yPosition)
+        pdf.text(`RevPAR: GHS ${performance.revPAR || 0}`, 20, yPosition)
         yPosition += 6
         pdf.text(`Total Bookings: ${performance.totalBookings || 0}`, 20, yPosition)
         yPosition += 6
@@ -163,12 +163,12 @@ export class AnalyticsExportService {
       
       // Revenue data
       if (revenue) {
-        csvData.push(['Total Revenue', `$${(revenue.totalRevenue || 0).toLocaleString()}`, 'Revenue'])
-        csvData.push(['This Week Revenue', `$${(revenue.revenueByPeriod.thisWeek || 0).toLocaleString()}`, 'Revenue'])
-        csvData.push(['This Month Revenue', `$${(revenue.revenueByPeriod.thisMonth || 0).toLocaleString()}`, 'Revenue'])
-        csvData.push(['This Year Revenue', `$${(revenue.revenueByPeriod.thisYear || 0).toLocaleString()}`, 'Revenue'])
-        csvData.push(['Online Revenue', `$${(revenue.revenueBySource.online || 0).toLocaleString()}`, 'Revenue'])
-        csvData.push(['Reception Revenue', `$${(revenue.revenueBySource.reception || 0).toLocaleString()}`, 'Revenue'])
+        csvData.push(['Total Revenue', `GHS ${(revenue.totalRevenue || 0).toLocaleString()}`, 'Revenue'])
+        csvData.push(['This Week Revenue', `GHS ${(revenue.revenueByPeriod.thisWeek || 0).toLocaleString()}`, 'Revenue'])
+        csvData.push(['This Month Revenue', `GHS ${(revenue.revenueByPeriod.thisMonth || 0).toLocaleString()}`, 'Revenue'])
+        csvData.push(['This Year Revenue', `GHS ${(revenue.revenueByPeriod.thisYear || 0).toLocaleString()}`, 'Revenue'])
+        csvData.push(['Online Revenue', `GHS ${(revenue.revenueBySource.online || 0).toLocaleString()}`, 'Revenue'])
+        csvData.push(['Reception Revenue', `GHS ${(revenue.revenueBySource.reception || 0).toLocaleString()}`, 'Revenue'])
       }
       
       // Occupancy data
@@ -185,13 +185,13 @@ export class AnalyticsExportService {
         csvData.push(['New Guests (Month)', `${guests.newGuestsThisMonth || 0}`, 'Guests'])
         csvData.push(['New Guests (Year)', `${guests.newGuestsThisYear || 0}`, 'Guests'])
         csvData.push(['Repeat Rate', `${guests.repeatGuestRate || 0}%`, 'Guests'])
-        csvData.push(['Average Lifetime Value', `$${(guests.guestLifetimeValue.average || 0).toLocaleString()}`, 'Guests'])
+        csvData.push(['Average Lifetime Value', `GHS ${(guests.guestLifetimeValue.average || 0).toLocaleString()}`, 'Guests'])
       }
       
       // Performance data
       if (performance) {
-        csvData.push(['Average Daily Rate', `$${performance.adr || 0}`, 'Performance'])
-        csvData.push(['RevPAR', `$${performance.revPAR || 0}`, 'Performance'])
+        csvData.push(['Average Daily Rate', `GHS ${performance.adr || 0}`, 'Performance'])
+        csvData.push(['RevPAR', `GHS ${performance.revPAR || 0}`, 'Performance'])
         csvData.push(['Total Bookings', `${performance.totalBookings || 0}`, 'Performance'])
         csvData.push(['Cancellation Rate', `${performance.conversionMetrics.cancellationRate || 0}%`, 'Performance'])
       }

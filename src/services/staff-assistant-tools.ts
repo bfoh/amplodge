@@ -29,7 +29,7 @@ import {
 } from '@/lib/booking-groups'
 import { getRoomAvailability, summarizeByRoomType } from '@/lib/availability'
 import { buildBookingPaymentEvent, appendPaymentEvent, parsePaymentEvents, formatMethodsLabel } from '@/lib/payment-events'
-import { fetchBookingsForStaffWeek, calculateStaffWeekResultInternal, type StaffRevenueSharedData } from '@/services/revenue-service'
+import { fetchBookingsForStaffWeek, calculateCompanyPeriodRevenue, calculateStaffWeekResultInternal, loadRevenueData, revenueByGuest } from '@/services/revenue-service'
 import { standaloneSalesService } from '@/services/standalone-sales-service'
 import { analyticsService } from '@/services/analytics-service'
 import { activityLogService } from '@/services/activity-log-service'
@@ -356,11 +356,12 @@ async function toolLookupGuest(args: any): Promise<ToolResult> {
 
   if (matches.length === 0) return { ok: false, error: `No guest found matching "${args.query}".` }
 
+  const paidByGuest = revenueByGuest(await loadRevenueData())
   // Compute revenue/stay count live from bookings (matches GuestsPage's approach)
   // rather than trusting guests.totalRevenue/totalStays, which can go stale.
   const enriched = matches.map((g: any) => {
     const guestBookings = (bookings as any[]).filter((b: any) => b.guestId === g.id && b.status !== 'cancelled')
-    const totalRevenue = guestBookings.reduce((s, b) => s + Number(b.totalPrice || 0), 0)
+    const totalRevenue = paidByGuest.get(g.id) || 0
     return { id: g.id, name: g.name, email: g.email, phone: g.phone, totalRevenue, totalStays: guestBookings.length }
   })
 
@@ -680,19 +681,6 @@ async function toolApplyDiscount(args: any, staffCtx: StaffCtx): Promise<ToolRes
 // Revenue, stats & reporting tools
 // ---------------------------------------------------------------------------
 
-/** One shared fetch reused across every staff member when computing an all-staff breakdown — avoids N redundant full-table fetches. */
-async function loadStaffRevenueSharedData(): Promise<StaffRevenueSharedData> {
-  const [bookings, properties, guests, chargesRaw, staffRows, standaloneSales] = await Promise.all([
-    db.bookings.listAll(),
-    db.properties.listAll(),
-    db.guests.listAll(),
-    db.bookingCharges.listAll().catch(() => []),
-    db.staff.listAll().catch(() => []),
-    standaloneSalesService.getAllSales().catch(() => []),
-  ])
-  return { bookings, properties, guests, chargesRaw, staffRows, standaloneSales }
-}
-
 async function resolveStaff(query: string): Promise<{ id: string; userId?: string; name: string; role: string } | ToolResult> {
   const q = (query || '').trim().toLowerCase()
   if (!q) return { ok: false, error: 'No staff member specified.' }
@@ -724,7 +712,7 @@ async function toolGetMyRevenue(args: any, staffCtx: StaffCtx): Promise<ToolResu
   if (result.additionalRevenue > 0) extras.push(`GH₵${result.additionalRevenue.toFixed(2)} in extra charges`)
   if (result.standaloneSalesRevenue > 0) extras.push(`GH₵${result.standaloneSalesRevenue.toFixed(2)} in standalone sales`)
   const humanSummary = `Your revenue for ${label}: GH₵${result.grandRevenue.toFixed(2)} across ${result.bookingCount} booking(s)`
-    + (extras.length ? `, plus ${extras.join(' and ')}` : '') + '.'
+    + (extras.length ? `, including ${extras.join(' and ')}` : '') + '.'
   return {
     ok: true,
     humanSummary,
@@ -761,14 +749,18 @@ async function toolGetStaffRevenue(args: any): Promise<ToolResult> {
 /** admin/manager: every staff member's revenue for a period, ranked highest first. */
 async function toolGetAllStaffRevenue(args: any): Promise<ToolResult> {
   const { start, end, label } = resolvePeriod(args.period)
-  const shared = await loadStaffRevenueSharedData()
-  const ranked = (shared.staffRows as any[])
-    .map((s: any) => {
-      const result = calculateStaffWeekResultInternal(s.userId || s.user_id || s.id, start, end, shared)
-      return { name: s.name, role: s.role || 'staff', grandRevenue: result.grandRevenue, bookingCount: result.bookingCount }
-    })
-    .filter((r) => r.grandRevenue > 0 || r.bookingCount > 0)
-    .sort((a, b) => b.grandRevenue - a.grandRevenue)
+  const shared = await loadRevenueData()
+  const company = calculateCompanyPeriodRevenue(start, end, shared)
+  const roleOf = new Map((shared.staffRows as any[]).map((s: any) => [s.userId || s.user_id || s.id, s.role]))
+  const ranked = company.byStaff.map((s) => ({
+    name: s.staffName,
+    role: roleOf.get(s.staffId) || 'staff',
+    grandRevenue: s.grandRevenue,
+    bookingCount: calculateStaffWeekResultInternal(s.staffId, start, end, shared).bookingCount,
+  }))
+  if (company.unassignedRevenue > 0) {
+    ranked.push({ name: 'Unassigned', role: '', grandRevenue: company.unassignedRevenue, bookingCount: 0 })
+  }
 
   const humanSummary = ranked.length > 0
     ? `Staff revenue for ${label}: ` + ranked.map((r) => `${r.name} GH₵${r.grandRevenue.toFixed(2)} (${r.bookingCount})`).join(', ') + '.'
@@ -778,18 +770,12 @@ async function toolGetAllStaffRevenue(args: any): Promise<ToolResult> {
 
 /** admin/manager: hotel-wide revenue — total, by room type, by payment method, by source, ADR/RevPAR. */
 async function toolGetHotelRevenue(args: any): Promise<ToolResult> {
-  // revenueByPeriod is always computed from the full booking history (fixed
-  // calendar buckets), but revenueByRoomType/ADR/RevPAR/byPaymentMethod/
-  // bySource are scoped to whatever startDate/endDate is passed — pass the
-  // resolved period's bounds so those breakdowns match periodValue, instead
-  // of silently reporting lifetime totals for a "today"/"thisMonth" question.
-  const { from, to } = resolvePeriod(args.period)
+  const { from, to, label } = resolvePeriod(args.period)
   const analytics = await analyticsService.getRevenueAnalytics(from, to)
-  const periodKey = (args.period || 'today') as keyof typeof analytics.revenueByPeriod
-  const periodValue = analytics.revenueByPeriod[periodKey] ?? analytics.revenueByPeriod.today
+  const periodValue = analytics.totalRevenue
   const topRoomTypes = [...analytics.revenueByRoomType].sort((a, b) => b.revenue - a.revenue).slice(0, 5)
 
-  const humanSummary = `Hotel revenue for ${String(args.period || 'today')}: GH₵${periodValue.toFixed(2)}. `
+  const humanSummary = `Hotel revenue for ${label}: GH₵${periodValue.toFixed(2)}. `
     + `ADR GH₵${analytics.averageDailyRate.toFixed(2)}, RevPAR GH₵${analytics.revenuePerAvailableRoom.toFixed(2)}. `
     + (topRoomTypes.length ? `Top room types: ${topRoomTypes.map((t) => `${t.roomTypeName} GH₵${t.revenue.toFixed(2)}`).join(', ')}.` : '')
 

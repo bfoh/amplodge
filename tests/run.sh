@@ -83,9 +83,9 @@ if [[ "$filter" == "audit" ]]; then
 fi
 
 echo "── unit"
-for s in room-types group-bookings accounting allocation cash-basis reservations-view count-display row-patching revenue-visibility booking-dates confirmation-email employee-deletion; do unit "$s"; done
+for s in room-types group-bookings accounting allocation cash-basis revenue-ledger booking-records database-wrapper reservations-view count-display row-patching revenue-visibility booking-dates confirmation-email employee-deletion; do unit "$s"; done
 echo "── end-to-end"
-for s in lifecycle groups-analytics group-membership group-invoice charges-repeat all-write-paths; do e2e "$s"; done
+for s in lifecycle groups-analytics group-membership group-invoice charges-repeat all-write-paths payment-balances; do e2e "$s"; done
 echo "── functions"
 for s in concierge-rooms create-employee key-cards key-card-stay beddilo-connect; do fn "$s"; done
 

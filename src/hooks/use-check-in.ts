@@ -3,7 +3,8 @@ import { db, auth } from '@/lib/db'
 import { toast } from 'sonner'
 import { activityLogService } from '@/services/activity-log-service'
 import { Booking, Room, Guest, PaymentSplit } from '@/types'
-import { buildCheckInPaymentEvent, appendPaymentEvent, parsePaymentEvents, aggregateMethodTotals } from '@/lib/payment-events'
+import { amountPaidOf, effectiveRoomPrice } from '@/services/booking-payment-service'
+import { buildCheckInPaymentEvent, recordPaymentInNotes, parsePaymentEvents, aggregateMethodTotals } from '@/lib/payment-events'
 
 // Define a standardized CheckInOptions interface
 export interface CheckInOptions {
@@ -115,6 +116,8 @@ export function useCheckIn() {
             const finalAmount = discountAmount && discountAmount > 0
                 ? Math.max(0, totalPrice - discountAmount)
                 : totalPrice
+            // What the guest owes for the room, group discount and charges included.
+            const roomWorth = effectiveRoomPrice({ ...actualBooking, totalPrice, discountAmount: discountAmount || 0, finalAmount })
 
             // 4. Update Booking with the resolved ID
             console.log('[useCheckIn] Attempting to update booking:', bookingId, 'with discount:', discountAmount)
@@ -146,7 +149,7 @@ export function useCheckIn() {
                     splits: paymentSplits?.map(s => ({ method: s.method, amount: s.amount })),
                 })
                 if (checkInEvent) {
-                    existingReq = appendPaymentEvent(existingReq, checkInEvent)
+                    existingReq = recordPaymentInNotes(existingReq, checkInEvent, roomWorth)
                 }
                 updateData.specialRequests = existingReq
 
@@ -225,8 +228,8 @@ export function useCheckIn() {
 
                 // Send notification to guest - use final amount (after discount)
                 // Extract prior payment info from booking
-                const priorAmountPaid = booking.amountPaid || 0
-                const priorPaymentStatus = booking.paymentStatus || 'pending'
+                const priorAmountPaid = amountPaidOf(actualBooking)
+                const priorPaymentStatus = priorAmountPaid >= roomWorth ? 'full' : 'part'
                 const priorPayment = priorAmountPaid > 0 ? {
                     amountPaid: priorAmountPaid,
                     paymentStatus: priorPaymentStatus as 'full' | 'part' | 'pending'
@@ -234,7 +237,7 @@ export function useCheckIn() {
 
                 await sendCheckInNotification(guest, room, bookingForNotification, {
                     method: paymentMethod,
-                    amount: finalAmount
+                    amount: roomWorth
                 }, priorPayment)
                 console.log('✅ [useCheckIn] Guest notification sent')
 

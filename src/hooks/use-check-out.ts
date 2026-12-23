@@ -10,7 +10,7 @@ import {
     sendInvoiceEmail,
     buildGuestInvoiceUrl,
 } from '@/services/invoice-service'
-import { recordBookingPayment, outstandingBalance } from '@/services/booking-payment-service'
+import { recordBookingPayment, outstandingBalance, effectiveRoomPrice } from '@/services/booking-payment-service'
 import { bookingChargesService } from '@/services/booking-charges-service'
 import { promptCollectCards } from '@/services/key-card-prompt'
 
@@ -44,6 +44,12 @@ export function useCheckOut() {
             const staffName = user?.user_metadata?.full_name || user?.user_metadata?.name || user?.email || 'Staff'
             const nowIso = new Date().toISOString()
 
+            // Lists show rows without their notes, where payments and group
+            // discounts are kept, so the figures below use the stored booking.
+            const storedRow: any = await db.bookings.get(booking.id)
+            if (!storedRow) throw new Error('This booking no longer exists')
+            const stored = { ...booking, ...storedRow }
+
             // Record what was collected BEFORE the status flips, so the money is
             // on the row by the time the invoice is built from it. Check-out used
             // to record nothing at all, leaving every balance settled at the desk
@@ -54,9 +60,8 @@ export function useCheckOut() {
                 if (collected == null) {
                     const charges = await bookingChargesService
                         .getChargesForBooking(booking.id)
-                        .catch(() => [] as any[])
                     const chargesTotal = (charges as any[]).reduce((sum: number, c: any) => sum + (Number(c.amount) || 0), 0)
-                    collected = outstandingBalance(booking, chargesTotal)
+                    collected = outstandingBalance(stored, chargesTotal)
                     method = method || booking.paymentMethod || booking.payment_method || booking.payment?.method || 'cash'
                 }
                 if (collected && collected > 0) {
@@ -72,6 +77,7 @@ export function useCheckOut() {
                 }
             } catch (paymentErr) {
                 console.error('[useCheckOut] Failed to record check-out payment:', paymentErr)
+                toast.error('The payment was not saved. Write it down and tell a manager.', { duration: 15000 })
             }
 
             await db.bookings.update(booking.id, {
@@ -130,9 +136,7 @@ export function useCheckOut() {
                         last_check_out: booking.checkOut,
                         last_source: booking.source || 'reception',
                         // What the guest actually owed, not the pre-discount price.
-                        total_revenue: (guest?.totalRevenue || 0) + Number(
-                            booking.amount ?? booking.finalAmount ?? booking.totalPrice ?? 0
-                        ),
+                        total_revenue: (guest?.totalRevenue || 0) + effectiveRoomPrice(stored),
                         total_stays: (guest?.totalStays || 0) + 1,
                     })
                 } catch (historyErr) {
@@ -144,7 +148,8 @@ export function useCheckOut() {
             if (guest && room) {
                 try {
                     const bookingWithDetails = {
-                        ...booking,
+                        ...stored,
+                        specialRequests: stored.special_requests || stored.specialRequests || '',
                         actualCheckOut: nowIso,
                         guest,
                         room: {

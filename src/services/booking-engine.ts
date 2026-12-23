@@ -4,6 +4,7 @@ import { activityLogService } from './activity-log-service'
 import { sendBookingConfirmation } from './notifications'
 import { createPreInvoiceData, generateInvoicePDF, blobToBase64 } from './invoice-service'
 import { parsePaymentEvents, type PaymentEvent } from '@/lib/payment-events'
+import { effectiveRoomPrice } from './booking-payment-service'
 
 export interface LocalBooking {
   _id: string
@@ -407,7 +408,9 @@ class BookingEngine {
       billingContact: (bookingData as any).billingContact,
       additionalCharges: (bookingData as any).additionalCharges,
       discount: (bookingData as any).discount,
-      subtotal: (bookingData as any).subtotal
+      subtotal: (bookingData as any).subtotal,
+      discountShare: (bookingData as any).discountShare,
+      chargesShare: (bookingData as any).chargesShare,
     }
 
     // Determine if we need to attach metadata
@@ -667,15 +670,14 @@ class BookingEngine {
     if (guestId) {
       Promise.resolve().then(async () => {
         try {
-          const existingGuest = await db.guests.get(guestId).catch(() => ({} as any))
+          // Lifetime revenue and stays are added at check-out, once. Adding them
+          // here as well counted every completed stay twice.
           const guestUpdatePayload = {
             last_booking_date: now,
             last_room_number: local.roomNumber,
             last_check_in: local.dates.checkIn,
             last_check_out: local.dates.checkOut,
             last_source: local.source || 'reception',
-            total_revenue: (existingGuest?.total_revenue || 0) + Number(local.amount || 0),
-            total_stays: (existingGuest?.total_stays || 0) + 1,
           }
           console.log('[BookingEngine] Persisting booking source to guest record:', guestId, guestUpdatePayload)
           await db.guests.update(guestId, guestUpdatePayload)
@@ -1362,8 +1364,9 @@ class BookingEngine {
                 last_check_in: booking.checkIn,
                 last_check_out: booking.checkOut,
                 last_source: booking.source || 'reception',
-                total_revenue: Number(booking.totalPrice || 0),
-                total_stays: (guestForUpdate.total_stays || 0) + 1
+                // Check-out already added this stay; only fill in what is missing.
+                total_revenue: Math.max(Number(guestForUpdate.totalRevenue ?? guestForUpdate.total_revenue) || 0, effectiveRoomPrice(booking)),
+                total_stays: Math.max(Number(guestForUpdate.totalStays ?? guestForUpdate.total_stays) || 0, 1)
               }
               console.log('[BookingEngine] Saving guest history update:', JSON.stringify(guestHistoryUpdate, null, 2))
               await db.guests.update(booking.guestId, guestHistoryUpdate)
@@ -1866,8 +1869,8 @@ class BookingEngine {
               last_check_in: booking.checkIn || booking.check_in,
               last_check_out: booking.checkOut || booking.check_out,
               last_source: booking.source || 'reception',
-              total_revenue: (guest?.total_revenue || 0) + Number(booking.totalPrice || booking.total_price || 0),
-              total_stays: (guest?.total_stays || 0) + 1
+              total_revenue: (Number(guest?.totalRevenue ?? guest?.total_revenue) || 0) + effectiveRoomPrice(booking),
+              total_stays: (Number(guest?.totalStays ?? guest?.total_stays) || 0) + 1
             }
             console.log('[BookingEngine] Check-out: Saving guest history:', JSON.stringify(guestHistoryUpdate, null, 2))
             await db.guests.update(guestIdToUse, guestHistoryUpdate)

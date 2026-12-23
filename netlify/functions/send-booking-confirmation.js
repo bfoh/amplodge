@@ -87,11 +87,13 @@ export function collected(rows) {
   for (const b of rows) {
     const sr = b.special_requests || '';
     const events = comment(sr, 'PAYMENT_EVENTS');
+    const pd = comment(sr, 'PAYMENT_DATA');
     if (Array.isArray(events) && events.length) {
-      total += events.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+      const recorded = events.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+      // An extension's payment is only in the room's running total.
+      total += pd?.perRoom === true ? Math.max(recorded, Number(pd.amountPaid) || 0) : recorded;
       continue;
     }
-    const pd = comment(sr, 'PAYMENT_DATA');
     const amount = Number(pd?.amountPaid) || 0;
     if (amount <= 0) continue;
     if (pd?.perRoom === true) { total += amount; continue; }
@@ -102,6 +104,22 @@ export function collected(rows) {
   return Math.round(total * 100) / 100;
 }
 
+/**
+ * Discounts and extra charges put on the whole reservation, which live on one
+ * room's GROUP_DATA. Mirrors groupTotalsOf in src/lib/payment-events.ts: the
+ * total in this email must be the total the app will ask for.
+ */
+export function reservationExtras(rows) {
+  for (const b of rows) {
+    const data = comment(b.special_requests || '', 'GROUP_DATA') || {};
+    const charges = (Array.isArray(data.additionalCharges) ? data.additionalCharges : [])
+      .reduce((s, c) => s + (Number(c?.amount) || 0), 0);
+    const discount = Math.max(0, Number(data.discount?.amount) || 0);
+    if (charges || discount) return { charges, discount };
+  }
+  return { charges: 0, discount: 0 };
+}
+
 export function buildEmail(rows, rooms) {
   const first = rows[0];
   const group = comment(first.special_requests || '', 'GROUP_DATA') || {};
@@ -110,7 +128,9 @@ export function buildEmail(rows, rooms) {
 
   const name = billing.fullName || billing.name || snapshot.name || first.guest_name || 'Guest';
   const reference = group.groupReference || '';
-  const total = rows.reduce((s, b) => s + (Number(b.total_price) || 0), 0);
+  const extras = reservationExtras(rows);
+  const roomsTotal = rows.reduce((s, b) => s + (Number(b.total_price) || 0), 0);
+  const total = Math.max(0, Math.round((roomsTotal + extras.charges - extras.discount) * 100) / 100);
   const paid = Math.min(collected(rows), total);
   const balance = Math.max(0, Math.round((total - paid) * 100) / 100);
   const isGroup = rows.length > 1;
@@ -148,6 +168,10 @@ export function buildEmail(rows, rooms) {
 
     <table style="width:100%;border-collapse:collapse;margin:16px 0">
       ${roomLines}
+      ${extras.charges ? `<tr><td style="padding:6px 0">Additional charges</td>
+          <td style="padding:6px 0;text-align:right">${money(extras.charges)}</td></tr>` : ''}
+      ${extras.discount ? `<tr><td style="padding:6px 0">Discount</td>
+          <td style="padding:6px 0;text-align:right">- ${money(extras.discount)}</td></tr>` : ''}
       <tr><td style="padding:8px 0;font-weight:bold">Total</td>
           <td style="padding:8px 0;text-align:right;font-weight:bold">${money(total)}</td></tr>
     </table>

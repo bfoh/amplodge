@@ -11,6 +11,8 @@
  * bookings (which will fall back to legacy amountPaid-based attribution).
  */
 
+import { allocateByWeight, toCents } from './money'
+
 export interface PaymentEvent {
   stage: 'booking' | 'checkin' | 'checkout'
   amount: number                                         // amount collected at this stage
@@ -150,6 +152,153 @@ export function parseAmountPaid(specialRequests: string | undefined | null): num
   }
 }
 
+/**
+ * Everything collected on a booking so far, from its notes.
+ *
+ * The events and PAYMENT_DATA can each hold money the other lacks: an extension
+ * is only in PAYMENT_DATA, and check-ins before December 2026 are only in the
+ * events. The larger is what was collected, except that a PAYMENT_DATA figure
+ * not marked perRoom may be a whole group's, so there the events decide.
+ */
+export function paidSoFar(specialRequests: string | undefined | null): number {
+  const stored = parseAmountPaid(specialRequests)
+  const events = parsePaymentEvents(specialRequests)
+  if (events.length === 0) return stored
+  const eventsTotal = Math.round(events.reduce((s, e) => s + (Number(e.amount) || 0), 0) * 100) / 100
+  const perRoom = /<!-- PAYMENT_DATA:[^>]*"perRoom":true/.test(specialRequests || '')
+  return perRoom ? Math.max(stored, eventsTotal) : eventsTotal
+}
+
+/** The notes with their PAYMENT_DATA total set to this room's own paid figure. */
+export function setAmountPaid(
+  specialRequests: string | undefined | null,
+  amountPaid: number,
+  roomPrice: number
+): string {
+  const notes = specialRequests || ''
+  const match = notes.match(/<!-- PAYMENT_DATA:(.*?) -->/)
+  let previous: any = {}
+  if (match?.[1]) {
+    try { previous = JSON.parse(match[1]) } catch { /* replaced below */ }
+  }
+  const paid = Math.max(0, Math.round(amountPaid * 100) / 100)
+  const paymentStatus = paid <= 0 ? 'pending' : roomPrice > 0 && paid >= roomPrice ? 'full' : 'part'
+  const comment = `<!-- PAYMENT_DATA:${JSON.stringify({ ...previous, amountPaid: paid, paymentStatus, perRoom: true })} -->`
+  return match ? notes.replace(match[0], () => comment) : `${notes}\n\n${comment}`.trim()
+}
+
+/**
+ * Record a payment in a booking's notes: the event and the running total
+ * together. Writing only the event left a guest who paid at check-in being
+ * asked for the same money again at check-out.
+ *
+ * Recording a stage again replaces it, so a retry cannot count twice.
+ */
+export function recordPaymentInNotes(
+  specialRequests: string | undefined | null,
+  event: PaymentEvent,
+  roomPrice: number
+): string {
+  const replaced = parsePaymentEvents(specialRequests)
+    .filter((e) => e.stage === event.stage)
+    .reduce((s, e) => s + (Number(e.amount) || 0), 0)
+  const paid = paidSoFar(specialRequests) - replaced + (Number(event.amount) || 0)
+  return setAmountPaid(appendPaymentEvent(specialRequests, event), paid, roomPrice)
+}
+
+/**
+ * The last line of defence for a booking's notes, applied to every write.
+ *
+ * special_requests is one text column holding the payments, guest snapshot and
+ * group link, and is always rewritten whole. A caller starting from a stale or
+ * blank copy erases all of it, which check-out used to do. No feature removes one of these records on purpose, so anything
+ * stored that the new text lacks is put back.
+ */
+export function keepBookingRecords(
+  stored: string | undefined | null,
+  next: string | undefined | null
+): { notes: string; restored: string[] } {
+  let notes = next || ''
+  const restored: string[] = []
+  const records = new Map<string, string>()
+  for (const m of (stored || '').matchAll(/<!-- ([A-Z][A-Z_]*):[\s\S]*?-->/g)) records.set(m[1], m[0])
+
+  for (const [name, comment] of records) {
+    if (notes.includes(`<!-- ${name}:`)) continue
+    notes = `${notes}\n\n${comment}`.trim()
+    restored.push(name)
+  }
+
+  const events = parsePaymentEvents(notes)
+  const lost = parsePaymentEvents(stored).filter((e) => !events.some((n) => n.stage === e.stage))
+  if (lost.length > 0) {
+    const all = [...lost, ...events]
+    notes = notes.replace(/<!-- PAYMENT_EVENTS:.*? -->/, () => `<!-- PAYMENT_EVENTS:${JSON.stringify(all)} -->`)
+    const total = Math.round(all.reduce((s, e) => s + (Number(e.amount) || 0), 0) * 100) / 100
+    notes = notes.replace(/<!-- PAYMENT_DATA:(.*?) -->/, (whole, json) => {
+      try {
+        const data = JSON.parse(json)
+        return Number(data.amountPaid) >= total ? whole : `<!-- PAYMENT_DATA:${JSON.stringify({ ...data, amountPaid: total })} -->`
+      } catch { return whole }
+    })
+    restored.push(...lost.map((e) => `${e.stage} payment`))
+  }
+  return { notes, restored }
+}
+
+/**
+ * What a booking's own GROUP_DATA adds to (group charges) or takes off (group
+ * discount) its room price.
+ *
+ * Reception can put breakfast or a discount on a whole reservation. Those are
+ * stored on the primary room only, while the money is shared over every room,
+ * so each room carries its share: `discountShare` / `chargesShare`. Older rows
+ * have only the totals; the primary's share follows from the stored subtotal.
+ */
+export function groupShareOf(
+  specialRequests: string | undefined | null,
+  roomPrice: number
+): { discount: number; charges: number } {
+  const data: any = parseGroupData(specialRequests)
+  if (!data) return { discount: 0, charges: 0 }
+  const cents = (n: any) => Math.round((Number(n) || 0) * 100) / 100
+  if (data.discountShare != null || data.chargesShare != null) {
+    return { discount: cents(data.discountShare), charges: cents(data.chargesShare) }
+  }
+  const { discount, charges } = groupTotalsOf(data)
+  if (!discount && !charges) return { discount: 0, charges: 0 }
+  if (!data.groupId) return { discount, charges }
+  const weight = Number(data.subtotal) > 0 ? Math.min(1, roomPrice / Number(data.subtotal)) : 0
+  const share = cents(charges * weight)
+  const net = cents((Number(data.subtotal) - discount + charges) * weight)
+  return weight > 0 ? { discount: cents(roomPrice + share - net), charges: share } : { discount: 0, charges: 0 }
+}
+
+/**
+ * Each room's share of a reservation's discount and extra charges.
+ *
+ * Divided from the net total, exactly as the payment itself is, so a group
+ * that paid in full owes nothing on any room — not even a stray pesewa.
+ */
+export function shareGroupTotals(
+  prices: number[],
+  totals: { discount: number; charges: number }
+): Array<{ discount: number; charges: number }> {
+  const rooms = prices.reduce((s, p) => s + p, 0)
+  const nets = allocateByWeight(prices, Math.max(0, rooms - totals.discount + totals.charges))
+  const charges = allocateByWeight(prices, totals.charges)
+  return prices.map((p, i) => ({ discount: toCents(p + charges[i] - nets[i]), charges: charges[i] }))
+}
+
+/** The whole reservation's discount and extra charges, from a parsed GROUP_DATA. */
+export function groupTotalsOf(data: any): { discount: number; charges: number } {
+  return {
+    discount: Math.max(0, Number(data?.discount?.amount) || 0),
+    charges: (Array.isArray(data?.additionalCharges) ? data.additionalCharges : [])
+      .reduce((s: number, c: any) => s + (Number(c?.amount) || 0), 0),
+  }
+}
+
 /** Rooms booked in one sitting land within seconds of each other; days apart means a separate payment. */
 const GROUP_BATCH_GAP_MS = 30 * 60 * 1000
 
@@ -243,7 +392,8 @@ export function buildLegacyGroupBatches(bookings: any[]): Map<string, LegacyGrou
  * means, so they are read in order of how much they can be trusted:
  *
  *   1. PAYMENT_EVENTS — one entry per stage, always this room's own share.
- *      Where they exist they are the whole story for that room.
+ *      Money for a stay extension is only in the running total, so a larger
+ *      total marked `perRoom` wins over them (see paidSoFar).
  *   2. A legacy batch stamp — one payment written onto every room booked in
  *      that sitting. Counted once for the batch, not once per room, or a
  *      group's deposit multiplies by the number of rooms that share it.
@@ -263,7 +413,7 @@ export function totalCollected(bookings: any[]): number {
 
     const events = parsePaymentEvents(specialReq)
     if (events.length > 0) {
-      total += events.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+      total += paidSoFar(specialReq)
       continue
     }
 
@@ -333,25 +483,111 @@ export function formatMethodsLabel(events: PaymentEvent[]): string {
     .join(' + ')
 }
 
+export interface RoomRevenueShare {
+  /** Who took it. Both blank when nothing on the booking says. */
+  staffId: string
+  staffName: string
+  amount: number
+  /** The same amount by method; empty when no method was ever recorded. */
+  byMethod: Record<string, number>
+  /** When the money was taken; blank for money with no payment event behind it. */
+  paidAt: string
+}
+
 /**
- * Given a list of PaymentEvents and an effective price, compute how much
- * revenue is attributed to a specific staff member.
- *
- * Rules:
- * Cash basis: only money that has actually been collected counts. A guest who
- * is still in the room owing part of the bill is not revenue for anybody yet —
- * crediting that balance to the check-in staff inflated what each person looked
- * to have taken. The one exception is a COMPLETED check-out: a guest does not
- * leave owing money, so an uncovered balance on a checked-out stay is treated as
- * settled at the desk and credited to whoever checked them out.
- *
- * - If there are recorded PaymentEvents, sum events where event.staffId === staffId.
- * - If there are NO recorded events (legacy booking), use amountPaidAtBooking and
- *   paymentStatus to attribute only what the creator actually collected:
- *     · 'full'    → effectivePrice to creator
- *     · 'part'    → amountPaidAtBooking to creator
- *     · 'pending' → 0 to creator (nothing collected at booking)
+ * Names saved when the app did not know who was signed in. They identify
+ * nobody, so the money goes to whoever is on record as handling the booking.
  */
+export const PLACEHOLDER_NAMES = new Set(['staff', 'system', 'unknown', 'guest', 'online', 'admin', 'user'])
+
+export interface RoomRevenueInput {
+  events: PaymentEvent[]
+  /** What the room is worth, after any discount. */
+  price: number
+  status?: string
+  createdBy?: string
+  checkInBy?: string
+  checkOutBy?: string
+  /** Method for money that no event names one for. */
+  fallbackMethod?: string
+  /** For bookings with no events: what their notes say was paid. */
+  legacyPaid?: number
+  legacyStatus?: 'full' | 'part' | 'pending'
+  /** Extras on the booking. A check-out payment covers these too, and they are counted on their own. */
+  chargesTotal?: number
+}
+
+/**
+ * Split a booking's room revenue into who took it, how and when.
+ *
+ * Every report adds up these shares, so they are the one place the rules live:
+ *  - Money counts when it is collected. A guest still in the house who owes a
+ *    balance has not earned the hotel that balance yet.
+ *  - A guest who has checked out has settled, so a balance nobody recorded is
+ *    credited to whoever handled the departure.
+ *  - The shares never add up to more than the room is worth. A check-out
+ *    payment that also covered extras counts only its room part here; anything
+ *    else over the price (a discount given after paying) reduces every payment
+ *    in proportion.
+ */
+export function allocateRoomRevenue(input: RoomRevenueInput): RoomRevenueShare[] {
+  const price = toCents(Math.max(0, input.price))
+  const createdBy = input.createdBy || ''
+  const settledBy = input.checkOutBy || input.checkInBy || createdBy
+  const shares: RoomRevenueShare[] = []
+  const add = (
+    staffId: string, staffName: string, amount: number, paidAt: string,
+    parts?: Array<{ method: string; amount: number }>
+  ) => {
+    if (!(amount > 0)) return
+    const usable = (parts || []).filter((p) => p.method && Number(p.amount) > 0)
+    const byMethod: Record<string, number> = {}
+    if (usable.length > 0) {
+      allocateByWeight(usable.map((p) => Number(p.amount)), amount).forEach((v, i) => {
+        if (v > 0) byMethod[usable[i].method] = toCents((byMethod[usable[i].method] || 0) + v)
+      })
+    } else if (input.fallbackMethod) {
+      byMethod[input.fallbackMethod] = amount
+    }
+    shares.push({ staffId, staffName, amount, byMethod, paidAt })
+  }
+
+  const settled = input.status === 'checked-out'
+  const events = input.events.filter((e) => e && Number(e.amount) > 0)
+
+  if (input.events.length === 0) {
+    const status = input.legacyStatus || 'pending'
+    const atBooking = status === 'full' ? price
+      : status === 'part' ? Math.min(price, toCents(input.legacyPaid || 0))
+        : 0
+    add(createdBy, '', atBooking, '')
+    if (settled) add(settledBy, '', toCents(price - atBooking), '')
+    return shares
+  }
+
+  let amounts = events.map((e) => toCents(Number(e.amount)))
+  const sum = () => toCents(amounts.reduce((s, a) => s + a, 0))
+  const extras = Math.max(0, toCents(input.chargesTotal || 0))
+  if (sum() > price && extras > 0) {
+    const i = events.findIndex((e) => e.stage === 'checkout')
+    if (i >= 0) amounts[i] = toCents(amounts[i] - Math.min(amounts[i], extras, sum() - price))
+  }
+  if (sum() > price) amounts = allocateByWeight(amounts, price)
+
+  events.forEach((e, i) => {
+    const known = !!(e.staffId || (e.staffName && !PLACEHOLDER_NAMES.has(e.staffName.trim().toLowerCase())))
+    const owner = known ? e.staffId || ''
+      : e.stage === 'booking' ? createdBy
+        : e.stage === 'checkin' ? input.checkInBy || createdBy
+          : settledBy
+    const parts = e.splits && e.splits.length > 0 ? e.splits : [{ method: e.method, amount: Number(e.amount) }]
+    add(owner, known ? e.staffName || '' : '', amounts[i], e.paidAt || '', parts)
+  })
+  if (settled) add(settledBy, '', toCents(price - sum()), '')
+  return shares
+}
+
+/** One staff member's part of a booking's room revenue. See allocateRoomRevenue for the rules. */
 export function computeStaffAttributedRevenue(
   events: PaymentEvent[],
   staffId: string,
@@ -364,92 +600,16 @@ export function computeStaffAttributedRevenue(
   dateRange?: { from: Date; to: Date },
   bookingStatus?: string
 ): number {
-  // A stay that has finished has been settled; one still in progress has not.
-  const settled = bookingStatus === 'checked-out'
-  if (events.length === 0) {
-    // Legacy booking — derive from stored amountPaid / paymentStatus
-    const status = paymentStatus || 'pending'
-    const paid = amountPaidAtBooking ?? 0
-
-    // 1. Booking creator gets what was collected at booking time
-    const creatorAmount = status === 'full'
-      ? effectivePrice
-      : status === 'part'
-        ? paid
-        : 0 // pending = nothing collected at booking time
-
-    // 2. Remaining balance counts only once the guest has actually left, when
-    // it must have been settled at the desk. It goes to the staff who handled
-    // the departure, falling back to the creator so it is never unowned —
-    // company-wide totals sum these per-staff figures (HRPage).
-    const remainder = settled ? Math.max(0, effectivePrice - creatorAmount) : 0
-    const checkInStaff = checkOutBy || checkInBy || createdBy
-
-    let attributed = 0
-    
-    // For legacy bookings, we don't have event timestamps. 
-    // To ensure consistency, if a dateRange is provided, we only attribute if the booking falls in or near the range.
-    // However, the safest for reports is to attribute the full amount if no range, 
-    // or use the booking's presence in the week as a filter (handled in revenue-service).
-    if (createdBy === staffId) attributed += creatorAmount
-    if (remainder > 0 && checkInStaff === staffId) attributed += remainder
-    
-    return attributed
-  }
-
-  // Modern booking with recorded PaymentEvents
-  let attributed = 0
-  const coveredTotal = events.reduce((sum, e) => sum + e.amount, 0)
-
-  // A booking can never earn more than it is worth. When a discount is applied
-  // AFTER money was collected — the guest pays GHS 700 up front, reception
-  // discounts the stay to GHS 350 at check-in — the events still add up to the
-  // pre-discount figure, and crediting them whole reports revenue the hotel
-  // does not have. Scale every event down by the same factor so the shares
-  // still add up to what the booking is actually worth.
-  const overshoot = coveredTotal > effectivePrice && coveredTotal > 0
-  const scale = overshoot ? effectivePrice / coveredTotal : 1
-
-  for (const e of events) {
-    // If date range is provided, only count events in that range
-    if (dateRange) {
-      const eventDate = new Date(e.paidAt)
-      if (eventDate < dateRange.from || eventDate > dateRange.to) continue
-    }
-
-    if (e.stage === 'booking') {
-      // Booking stage events go to whoever recorded them (usually creator)
-      if (e.staffId === staffId) attributed += e.amount * scale
-    } else {
-      // checkin or checkout stage events go to the staff member who recorded the event
-      // If the event staff is missing, fallback to checkInBy or checkOutBy
-      const eventStaff = e.staffId || checkInBy || checkOutBy || ''
-      if (eventStaff === staffId) attributed += e.amount * scale
-    }
-  }
-
-  // An unrecorded balance counts only on a completed check-out, where the guest
-  // has left and therefore settled. While the guest is still in the room it is
-  // money nobody has collected, and counting it credited staff with revenue the
-  // hotel did not hold.
-  const gap = settled ? Math.max(0, effectivePrice - coveredTotal) : 0
-  if (gap > 0) {
-    const gapStaff = checkOutBy || checkInBy || createdBy
-    if (gapStaff === staffId) attributed += gap
-  }
-
-  return Math.round(attributed * 100) / 100
+  return toCents(allocateRoomRevenue({
+    events, price: effectivePrice, status: bookingStatus, createdBy, checkInBy, checkOutBy,
+    legacyPaid: amountPaidAtBooking, legacyStatus: paymentStatus,
+  })
+    .filter((s) => s.staffId === staffId)
+    .filter((s) => !dateRange || !s.paidAt || (new Date(s.paidAt) >= dateRange.from && new Date(s.paidAt) <= dateRange.to))
+    .reduce((sum, s) => sum + s.amount, 0))
 }
 
-/**
- * Per-payment-method totals of what THIS staff member collected on a booking.
- *
- * Same rules as computeStaffAttributedRevenue — only this staff's events count,
- * and a post-payment discount scales them down — but kept split by method so a
- * payment-method breakdown reports collections rather than raw booking totals.
- * Any unrecorded balance credited to this staff lands under `fallbackMethod`
- * (the booking's own payment method), since no event names a method for it.
- */
+/** The same figure split by the method it was collected with. */
 export function computeStaffAttributedByMethod(
   events: PaymentEvent[],
   staffId: string,
@@ -463,43 +623,12 @@ export function computeStaffAttributedByMethod(
   bookingStatus?: string
 ): Record<string, number> {
   const totals: Record<string, number> = {}
-  const add = (method: string, amount: number) => {
-    if (!(amount > 0)) return
-    const key = method || fallbackMethod || ''
-    if (!key) return
-    totals[key] = Math.round(((totals[key] || 0) + amount) * 100) / 100
+  for (const share of allocateRoomRevenue({
+    events, price: effectivePrice, status: bookingStatus, createdBy, checkInBy, checkOutBy, fallbackMethod,
+    legacyPaid: amountPaidAtBooking, legacyStatus: paymentStatus,
+  })) {
+    if (share.staffId !== staffId) continue
+    for (const [m, v] of Object.entries(share.byMethod)) totals[m] = toCents((totals[m] || 0) + v)
   }
-
-  if (events.length === 0) {
-    // Legacy booking — one figure, one method.
-    add(fallbackMethod, computeStaffAttributedRevenue(
-      events, staffId, effectivePrice, createdBy, checkOutBy, checkInBy, amountPaidAtBooking, paymentStatus,
-      undefined, bookingStatus
-    ))
-    return totals
-  }
-
-  const coveredTotal = events.reduce((sum, e) => sum + e.amount, 0)
-  const scale = coveredTotal > effectivePrice && coveredTotal > 0 ? effectivePrice / coveredTotal : 1
-
-  for (const e of events) {
-    const eventStaff = e.stage === 'booking'
-      ? e.staffId
-      : (e.staffId || checkInBy || checkOutBy || '')
-    if (eventStaff !== staffId) continue
-
-    const parts = e.splits && e.splits.length > 0
-      ? e.splits
-      : [{ method: e.method, amount: e.amount }]
-    for (const p of parts) {
-      add(p.method, Number(p.amount) * scale)
-    }
-  }
-
-  const gap = bookingStatus === 'checked-out' ? Math.max(0, effectivePrice - coveredTotal) : 0
-  if (gap > 0 && (checkOutBy || checkInBy || createdBy) === staffId) {
-    add(fallbackMethod, gap)
-  }
-
   return totals
 }

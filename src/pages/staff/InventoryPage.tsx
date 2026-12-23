@@ -1,3 +1,5 @@
+import { format } from 'date-fns'
+import { hotelDay } from '@/services/revenue-service'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useState, useEffect } from 'react'
 import { useSubscription } from '@/hooks/use-subscription'
@@ -107,6 +109,7 @@ export function InventoryPage() {
       setAllStaff(staff)
     } catch (e) {
       console.error('Failed to load revenue data', e)
+      toast.error('Could not load the sales figures. Please refresh the page.')
       // Ensure state is always safe arrays even on error
       setAllCharges([])
       setAllSales([])
@@ -219,17 +222,16 @@ export function InventoryPage() {
     return { start, end: now }
   }
 
-  const period = getPeriodRange(revPeriod)
-  const filteredCharges = allCharges.filter(c => {
-    const d = new Date(c.createdAt || c.created_at)
-    return d >= period.start && d <= period.end
-  })
-  const filteredSales = allSales.filter(s => {
-    const d = new Date(s.saleDate || s.sale_date)
-    return d >= period.start && d <= period.end
-  })
+  const range = getPeriodRange(revPeriod)
+  const period = { start: format(range.start, 'yyyy-MM-dd'), end: format(range.end, 'yyyy-MM-dd') }
+  const inPeriod = (raw: any) => { const d = hotelDay(raw); return !!d && d >= period.start && d <= period.end }
+  // Bookings carry their stored id as remoteId.
+  const bookingsMap = new Map(revBookings.map(b => [b.remoteId || b.id, b]))
+  // A cancelled booking was refunded, extras included.
+  const filteredCharges = allCharges.filter(c =>
+    inPeriod(c.createdAt || c.created_at) && bookingsMap.get(c.bookingId || c.booking_id)?.status !== 'cancelled')
+  const filteredSales = allSales.filter(s => inPeriod(s.saleDate || s.sale_date))
 
-  const bookingsMap = new Map(revBookings.map(b => [b.id, b]))
   const staffLookup = new Map(allStaff.map(s => [s.id, s.name]))
   const staffUserLookup = new Map(allStaff.map(s => [s.userId || s.user_id, s.name]))
   

@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react'
 import { Building2, Calendar, Users, DollarSign, TrendingUp, Clock, BarChart2, Home } from 'lucide-react'
 import { db, auth } from '@/lib/db'
 import { bookingEngine } from '../../services/booking-engine'
+import { ALL_TIME, loadRevenueData, revenueEntries, roomRates } from '@/services/revenue-service'
+import { toCents } from '@/lib/money'
 import { format, parseISO } from 'date-fns'
 import { safeFormatDate } from '@/lib/safe-date'
 import { formatCurrencySync, cn } from '../../lib/utils'
@@ -15,9 +17,9 @@ interface Stats {
   totalProperties: number
   activeBookings: number
   totalGuests: number
-  revenue: number
+  revenue: number | null
   occupancyRate: number
-  avgNightlyRate: number
+  avgNightlyRate: number | null
   todayCheckIns: number
   todayCheckOuts: number
   availableRooms: number
@@ -137,34 +139,19 @@ export function DashboardPage() {
         (b.status === 'confirmed' || b.status === 'checked-in')
       )
 
-      // Total revenue, on the same basis the Analytics page uses: a stay that
-      // has started earns its room price, a booking that has only been
-      // confirmed earns just the deposit collected against it. Amounts are
-      // discount-netted (b.amount) — totalPrice is the pre-discount figure and
-      // billed the hotel for money it had written off.
-      const confirmedBookings = allBookings.filter((b: any) =>
-        b.status === 'confirmed' || b.status === 'checked-in' || b.status === 'checked-out'
-      )
-      const totalRevenue = confirmedBookings.reduce((sum: number, b: any) => {
-        if (b.status === 'confirmed') return sum + (Number(b.amountPaid) || 0)
-        return sum + (Number(b.amount ?? b.totalPrice) || 0)
-      }, 0)
-
-      // Average nightly rate: room money over room nights. Deposits on bookings
-      // that have not started are deliberately excluded from both sides — mixing
-      // a part-payment into the numerator without its nights understates the rate.
-      const stayedBookings = confirmedBookings.filter((b: any) => b.status !== 'confirmed')
-      const stayedRoomRevenue = stayedBookings.reduce(
-        (sum: number, b: any) => sum + (Number(b.amount ?? b.totalPrice) || 0), 0
-      )
-      const totalNights = stayedBookings.reduce((sum: number, b: any) => {
-        const inD = new Date(b.dates.checkIn)
-        const outD = new Date(b.dates.checkOut)
-        const ms = Math.max(0, outD.getTime() - inD.getTime())
-        const nights = Math.max(1, Math.round(ms / (1000 * 60 * 60 * 24)))
-        return sum + nights
-      }, 0)
-      const avgRate = totalNights > 0 ? stayedRoomRevenue / totalNights : 0
+      // The same figures the Analytics page shows, from the same calculation.
+      // If they cannot be read, show a dash: a zero would look like a real total.
+      let totalRevenue: number | null = null
+      let avgRate: number | null = null
+      try {
+        const revenueData = await loadRevenueData()
+        totalRevenue = toCents(
+          revenueEntries(ALL_TIME.from, ALL_TIME.to, revenueData).reduce((sum, e) => sum + e.amount, 0)
+        )
+        avgRate = roomRates(ALL_TIME.from, ALL_TIME.to, revenueData).adr
+      } catch (error) {
+        console.error('Failed to load revenue:', error)
+      }
 
       // Calculate total rooms using only Staff Rooms (properties)
       const propertyRoomNumbers = new Set(
@@ -231,7 +218,7 @@ export function DashboardPage() {
         totalGuests: guests.length,
         revenue: totalRevenue,
         occupancyRate,
-        avgNightlyRate: avgRate || 0,
+        avgNightlyRate: avgRate,
         todayCheckIns: todayCheckIns.length,
         todayCheckOuts: todayCheckOuts.length,
         availableRooms,
@@ -352,7 +339,7 @@ export function DashboardPage() {
           <div className="space-y-0.5">
             <p className="text-[10px] uppercase tracking-wider font-bold text-muted-foreground">Total Revenue</p>
             <div className="text-xl sm:text-2xl font-bold text-stone-800 tabular-nums truncate">
-              {formatCurrencySync(stats.revenue, currency)}
+              {stats.revenue == null ? '—' : formatCurrencySync(stats.revenue, currency)}
             </div>
           </div>
           <p className="text-[10px] text-emerald-600 mt-2 font-bold flex items-center gap-1">

@@ -1,3 +1,4 @@
+import { toast } from 'sonner'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useEffect, useRef, useState } from 'react'
 import { useSubscription } from '@/hooks/use-subscription'
@@ -164,15 +165,7 @@ export function AnalyticsPage() {
       // Raw booking rows for the shared revenue calculation. The mapped shape
       // above is for display; revenue-service reads the stored payment metadata,
       // and both pages must be answering with the same numbers.
-      const rawRows = await db.bookings.listAll().catch(() => [] as any[])
-      setRevenueShared({
-        bookings: rawRows,
-        properties: shared.properties || [],
-        guests: shared.guests || [],
-        chargesRaw,
-        staffRows: staffRaw,
-        standaloneSales: salesRaw,
-      })
+      setRevenueShared(await analyticsService.revenueData(shared))
       
       setAllRevenueBookings(revenueData.bookings || [])
       setAllChargesRaw(chargesRaw)
@@ -202,6 +195,7 @@ export function AnalyticsPage() {
       )
     } catch (error) {
       console.error('Failed to load analytics:', error)
+      toast.error('Could not load the figures. Please refresh the page.')
     } finally {
       setLoading(false)
       loadingRef.current = false
@@ -323,7 +317,10 @@ export function AnalyticsPage() {
   const chargePeriodStartStr = format(chargeActivePeriod.start, 'yyyy-MM-dd')
   const chargePeriodEndStr   = format(chargeActivePeriod.end,   'yyyy-MM-dd')
 
+  const cancelledIds = new Set((revenueShared?.bookings || []).filter(b => b.status === 'cancelled').map(b => b.id))
   const filteredCharges = allChargesRaw.filter(c => {
+    // A cancelled booking was refunded, extras included.
+    if (cancelledIds.has(c.bookingId || c.booking_id)) return false
     const cd = (c.createdAt || c.created_at || '').slice(0, 10)
     if (!cd) return false
     return cd >= chargePeriodStartStr && cd <= chargePeriodEndStr

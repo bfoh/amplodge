@@ -1,3 +1,4 @@
+import { amountPaidOf, effectiveRoomPrice } from '@/services/booking-payment-service'
 import { useState, useEffect } from 'react'
 import { format, parseISO } from 'date-fns'
 import {
@@ -63,23 +64,12 @@ export function CheckInDialog({
     const checkOutDate = booking?.checkOut || booking?.dates?.checkOut
     const formattedCheckIn = checkInDate ? format(parseISO(checkInDate), 'PPP') : 'N/A'
     const formattedCheckOut = checkOutDate ? format(parseISO(checkOutDate), 'PPP') : 'N/A'
-    const totalAmount = booking?.totalPrice || booking?.amount || 0
+    const totalAmount = booking ? effectiveRoomPrice({ ...booking, totalPrice: booking.totalPrice ?? booking.amount }) : 0
     const roomNumber = room?.roomNumber || booking?.roomNumber || 'N/A'
 
     // Prior payment tracking
-    let priorAmountPaid = booking?.amountPaid || 0
-    let priorPaymentStatus = booking?.paymentStatus || 'pending'
-    if (!priorAmountPaid && booking) {
-        const sr = booking.special_requests || booking.specialRequests || ''
-        const pm = sr.match?.(/<!-- PAYMENT_DATA:(.*?) -->/)
-        if (pm) {
-            try {
-                const pd = JSON.parse(pm[1])
-                priorAmountPaid = pd.amountPaid || 0
-                priorPaymentStatus = pd.paymentStatus || 'pending'
-            } catch { /* ignore */ }
-        }
-    }
+    const priorAmountPaid = booking ? amountPaidOf(booking) : 0
+    const priorPaymentStatus = priorAmountPaid <= 0 ? 'pending' : priorAmountPaid >= totalAmount ? 'full' : 'part'
 
     const discount = parseFloat(discountAmount) || 0
     const afterDiscount = Math.max(0, totalAmount - discount)

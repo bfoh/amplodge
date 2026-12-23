@@ -36,6 +36,7 @@ export interface TableWrapper<TRow> {
     where?: Partial<Record<keyof TRow | string, any>>;
     orderBy?: any;
     pageSize?: number;
+    strict?: boolean;
   }): Promise<TRow[]>
   count(options?: { where?: Partial<Record<keyof TRow | string, any>> }): Promise<number | null>
   get(id: string): Promise<TRow>

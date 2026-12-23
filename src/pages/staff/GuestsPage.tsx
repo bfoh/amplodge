@@ -1,3 +1,4 @@
+import { loadRevenueData, revenueByGuest } from '@/services/revenue-service'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useEffect, useState } from 'react'
 import { Button } from '../../components/ui/button'
@@ -64,12 +65,16 @@ export function GuestsPage() {
   const loadGuests = async () => {
     try {
       // Fetch guests, bookings, rooms, and staff in parallel
-      const [guestsData, bookingsData, roomsData, staffData] = await Promise.all([
+      const [guestsData, revenueData, roomsData, staffData] = await Promise.all([
         (db as any).guests.list({ orderBy: { createdAt: 'desc' } }),
-        (db as any).bookings.list(),
+        loadRevenueData(),
         (db as any).rooms.list(),
         (db as any).staff.list({ include: ['user'] })
       ])
+
+      const bookingsData = revenueData.bookings
+      const paidByGuest = revenueByGuest(revenueData)
+      const bookedGuests = new Set(bookingsData.map((b: any) => b.guestId))
 
       // Map rooms for quick lookup
       const roomMap = new Map((roomsData || []).map((r: any) => [r.id, r.roomNumber]))
@@ -89,7 +94,6 @@ export function GuestsPage() {
 
       // Calculate stats per guest
       const guestStats = new Map<string, {
-        revenue: number;
         lastBooking: {
           checkIn: string;
           checkOut: string;
@@ -119,10 +123,7 @@ export function GuestsPage() {
           status: booking.status
         })
 
-        const current = guestStats.get(booking.guestId) || { revenue: 0, lastBooking: null }
-
-        // Update revenue
-        current.revenue += Number(booking.totalPrice || 0)
+        const current = guestStats.get(booking.guestId) || { lastBooking: null }
 
         // Determine if this booking should be the "displayed" one
         // Priority: 1. Checked-in (Active) 2. Most recent check-in date
@@ -167,7 +168,7 @@ export function GuestsPage() {
 
       // Merge stats into guest objects
       const guestsWithStats = guestsData.map((guest: any) => {
-        const stats = guestStats.get(guest.id) || { revenue: 0, lastBooking: null }
+        const stats = guestStats.get(guest.id) || { lastBooking: null }
 
         // Debug: Log what history data we have for each guest
         // Note: Supabase wrapper converts snake_case to camelCase
@@ -198,7 +199,10 @@ export function GuestsPage() {
 
         return {
           ...guest,
-          totalRevenue: stats.revenue || guest.totalRevenue || 0,
+          // Stored history is only for guests whose bookings are gone.
+          totalRevenue: paidByGuest.has(guest.id) || bookedGuests.has(guest.id)
+            ? paidByGuest.get(guest.id) || 0
+            : guest.totalRevenue || 0,
           lastBooking: stats.lastBooking || fallbackBooking
         }
       })

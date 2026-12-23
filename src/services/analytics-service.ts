@@ -1,7 +1,11 @@
 import { db, auth } from '@/lib/db'
 import { bookingEngine } from './booking-engine'
-import { startOfWeek, endOfWeek, endOfMonth, endOfYear } from 'date-fns'
-import { standaloneSalesService } from './standalone-sales-service'
+import { format, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear, subMonths, subYears } from 'date-fns'
+import { toCents } from '@/lib/money'
+import {
+  ALL_TIME, hotelDay, loadRevenueData, revenueEntries, roomRates,
+  type RevenueEntry, type StaffRevenueSharedData,
+} from './revenue-service'
 import type {
   RevenueAnalytics,
   OccupancyAnalytics,
@@ -10,16 +14,11 @@ import type {
   FinancialAnalytics
 } from '@/types/analytics'
 
-/** Decode payment method stored in charge notes as <!-- CHARGE_PAY:method --> */
-function decodeChargePaymentMethod(rawNotes: string | undefined | null): string {
-  if (!rawNotes) return ''
-  const match = (rawNotes as string).match(/<!-- CHARGE_PAY:(.*?) -->/)
-  return match?.[1] || ''
-}
-
 /** Pre-fetched shared data — pass to analytics methods to avoid redundant DB calls. */
 export interface AnalyticsSharedData {
   bookings: any[]
+  /** The same bookings as stored, notes included; revenue is worked out from these. */
+  rawBookings?: any[]
   roomTypes: any[]
   properties: any[]
   chargesRaw: any[]
@@ -28,581 +27,164 @@ export interface AnalyticsSharedData {
   staff: any[]
 }
 
+const revenueDataOf = new WeakMap<AnalyticsSharedData, StaffRevenueSharedData>()
+
 class AnalyticsService {
   /**
    * Fetch all shared data once. Pass result to individual analytics methods
    * to eliminate redundant DB calls across a single page load.
    */
   async prefetchSharedData(): Promise<AnalyticsSharedData> {
-    const [bookings, roomTypes, properties, chargesRaw, standaloneSales, guests, staff] =
+    // A read that fails must not pass for "nothing taken", so none are caught.
+    const [bookings, rawBookings, roomTypes, properties, chargesRaw, standaloneSales, guests, staff] =
       await Promise.all([
-        bookingEngine.getAllBookings().catch(() => [] as any[]),
+        bookingEngine.getAllBookings(),
+        db.bookings.listAll({ strict: true }),
         db.roomTypes.listAll().catch(() => [] as any[]),
-        db.properties.listAll().catch(() => [] as any[]),
-        (db.bookingCharges.listAll() as Promise<any[]>).catch(() => [] as any[]),
-        standaloneSalesService.getAllSales().catch(() => [] as any[]),
-        db.guests.listAll().catch(() => [] as any[]),
-        db.staff.listAll().catch(() => [] as any[]),
+        db.properties.listAll({ strict: true }),
+        db.bookingCharges.listAll({ strict: true }) as Promise<any[]>,
+        db.standaloneSales.listAll({ strict: true }) as Promise<any[]>,
+        db.guests.listAll({ strict: true }),
+        db.staff.listAll({ strict: true }),
       ])
-    return { bookings, roomTypes, properties, chargesRaw, standaloneSales, guests, staff }
+    // getAllBookings answers with an empty list when it fails.
+    if (bookings.length === 0 && rawBookings.length > 0) throw new Error('The bookings could not be loaded')
+    return { bookings, rawBookings, roomTypes, properties, chargesRaw, standaloneSales, guests, staff }
+  }
+
+  /** The stored rows in the shape every revenue figure is worked out from. */
+  async revenueData(shared?: AnalyticsSharedData): Promise<StaffRevenueSharedData> {
+    if (!shared) return loadRevenueData()
+    const known = revenueDataOf.get(shared)
+    if (known) return known
+    const data: StaffRevenueSharedData = {
+      bookings: shared.rawBookings ?? await db.bookings.listAll({ strict: true }),
+      properties: shared.properties, guests: shared.guests, chargesRaw: shared.chargesRaw,
+      staffRows: shared.staff, standaloneSales: shared.standaloneSales,
+    }
+    revenueDataOf.set(shared, data)
+    return data
   }
 
   /**
-   * Calculate comprehensive revenue analytics
+   * Revenue for a period (all time when none is given).
+   *
+   * Every figure here is a sum over the same list of payments the staff
+   * reports add up, so this page and those can never disagree.
    */
   async getRevenueAnalytics(
     startDate?: Date,
     endDate?: Date,
     shared?: AnalyticsSharedData
   ): Promise<RevenueAnalytics> {
-    try {
-      const bookings = shared?.bookings ?? await bookingEngine.getAllBookings()
-      const [roomTypes, properties, allChargesRaw, allStandaloneSales] = shared
-        ? [shared.roomTypes, shared.properties, shared.chargesRaw, shared.standaloneSales]
-        : await Promise.all([
-            db.roomTypes.listAll(),
-            db.properties.listAll(),
-            (db.bookingCharges.listAll() as Promise<any[]>).catch(() => [] as any[]),
-            standaloneSalesService.getAllSales().catch(() => [] as any[]),
-          ])
+    const data = await this.revenueData(shared)
+    const roomTypes: any[] = shared?.roomTypes ?? await db.roomTypes.listAll().catch(() => [])
+    const from = startDate ? format(startDate, 'yyyy-MM-dd') : ALL_TIME.from
+    const to = endDate ? format(endDate, 'yyyy-MM-dd') : ALL_TIME.to
+    const all = revenueEntries(ALL_TIME.from, ALL_TIME.to, data)
+    const inRange = (a: string, b: string) => all.filter((e) => e.day >= a && e.day <= b)
+    const sum = (list: RevenueEntry[]) => toCents(list.reduce((s, e) => s + e.amount, 0))
+    const entries = inRange(from, to)
 
-      // Group booking charges by booking ID for O(1) lookup
-      const chargesByBookingId = new Map<string, any[]>()
-      for (const c of (allChargesRaw || [])) {
-        const key = c.bookingId || c.booking_id || ''
-        if (!key) continue
-        if (!chargesByBookingId.has(key)) chargesByBookingId.set(key, [])
-        chargesByBookingId.get(key)!.push(c)
-      }
+    // Stay extensions are extra nights, so they count as room money.
+    const isRoom = (e: RevenueEntry) => e.kind === 'room' || e.category === 'room_extension'
+    const roomEntries = entries.filter(isRoom)
+    const extras = entries.filter((e) => e.kind !== 'room')
+    const additionalRevenueByCategory: Record<string, number> = {}
+    for (const e of extras) {
+      additionalRevenueByCategory[e.category] = toCents((additionalRevenueByCategory[e.category] || 0) + e.amount)
+    }
 
-      // Filter by date range if provided
-      const filteredBookings = startDate && endDate
-        ? bookings.filter(b => {
-          const checkIn = new Date(b.dates.checkIn)
-          return checkIn >= startDate && checkIn <= endDate
-        })
-        : bookings
+    const now = new Date()
+    const day = (d: Date) => format(d, 'yyyy-MM-dd')
+    const today = hotelDay(now)
+    const week = { from: day(startOfWeek(now, { weekStartsOn: 1 })), to: day(endOfWeek(now, { weekStartsOn: 1 })) }
+    const month = { from: day(startOfMonth(now)), to: day(endOfMonth(now)) }
+    const lastMonth = { from: day(startOfMonth(subMonths(now, 1))), to: day(endOfMonth(subMonths(now, 1))) }
+    const year = { from: day(startOfYear(now)), to: day(endOfYear(now)) }
+    const lastYear = { from: day(startOfYear(subYears(now, 1))), to: day(endOfYear(subYears(now, 1))) }
+    const total = (p: { from: string; to: string }) => sum(inRange(p.from, p.to))
 
-      // The same range has to reach charges and sales. Filtering only bookings
-      // left every charge and standalone sale ever recorded in the totals, so a
-      // one-week request reported all-time extras beside one week of rooms.
-      const inRequestedRange = (raw: string | undefined): boolean => {
-        if (!startDate || !endDate) return true
-        if (!raw) return false
-        const d = new Date(raw)
-        return !isNaN(d.getTime()) && d >= startDate && d <= endDate
-      }
-      // Charges on a cancelled booking are excluded for the same reason its room
-      // price is: the booking was refunded, so it earned nothing.
-      const cancelledBookingIds = new Set(
-        bookings.filter((b: any) => (b.status || '') === 'cancelled')
-          .map((b: any) => b._id || b.remoteId || b.id)
-      )
-      const chargesForRequest = (allChargesRaw || []).filter((c: any) =>
-        inRequestedRange(c.createdAt || c.created_at) &&
-        !cancelledBookingIds.has(c.bookingId || c.booking_id || ''))
-      const salesForRequest = (allStandaloneSales || []).filter((s: any) =>
-        inRequestedRange(s.saleDate || s.sale_date || s.createdAt || s.created_at))
-
-      // Calculate total revenue from checked-in/checked-out bookings only
-      const revenueBookings = filteredBookings.filter(
-        b => ['checked-in', 'checked-out'].includes(b.status)
-      )
-
-      // Also include deposits paid on CONFIRMED bookings.
-      // These are real cash received — the guest paid at booking time.
-      // For group bookings: only count the primary booking to avoid double-counting.
-      // Use createdAt (date deposit received) not checkIn for period placement.
-      const seenGroupDeposits = new Set<string>()
-      const depositBookings = bookings.filter(b => {
-        if (b.status !== 'confirmed') return false
-        if ((b.amountPaid || 0) <= 0 && b.paymentStatus === 'pending') return false
-        // Groups: each room now records its own share of what the group paid,
-        // so every member counts. Only the pre-2026-08-21 rows that still hold
-        // the batch-wide figure on every room are collapsed to one member —
-        // adding those up would count the same payment once per room.
-        if (b.groupId && !b.paymentPerRoom) {
-          if (!b.isPrimaryBooking) return false
-          if (seenGroupDeposits.has(b.groupId)) return false
-          seenGroupDeposits.add(b.groupId)
+    const byMethod = (list: RevenueEntry[]) => {
+      const r = { cash: 0, cashCount: 0, mobileMoney: 0, mobileMonetyCount: 0, card: 0, cardCount: 0, notPaid: 0, notPaidCount: 0 }
+      for (const e of list) {
+        let named = 0
+        for (const [method, amount] of Object.entries(e.byMethod)) {
+          if (method === 'cash') { r.cash = toCents(r.cash + amount); r.cashCount++ }
+          else if (method === 'mobile_money') { r.mobileMoney = toCents(r.mobileMoney + amount); r.mobileMonetyCount++ }
+          else if (method === 'card') { r.card = toCents(r.card + amount); r.cardCount++ }
+          else continue
+          named += amount
         }
-        return true
-      })
-
-      // Helper: get deposit amount for a booking (amountPaid for singles, full group deposit for groups)
-      const getDepositAmount = (b: any): number => {
-        return Number(b.amountPaid || 0)
+        const rest = toCents(e.amount - named)
+        if (rest !== 0) { r.notPaid = toCents(r.notPaid + rest); r.notPaidCount++ }
       }
+      return r
+    }
 
-      // Helper: place a deposit in a date range using createdAt
-      const depositInRange = (from: Date, to: Date): number =>
-        depositBookings.reduce((sum, b) => {
-          const created = new Date(b.createdAt || '')
-          if (isNaN(created.getTime())) return sum
-          if (created < from || created > to) return sum
-          return sum + getDepositAmount(b)
-        }, 0)
+    const rowOf = new Map(data.bookings.map((b: any) => [b.id, b]))
+    const typeName = new Map(roomTypes.map((t: any) => [t.id, t.name]))
+    const typeOfRoom = new Map(data.properties.map((p: any) => [p.id, p.propertyTypeId || p.property_type_id || '']))
+    const types = new Map<string, { revenue: number; bookings: Set<string> }>()
+    const source = { online: 0, reception: 0 }
+    for (const e of roomEntries) {
+      const row: any = rowOf.get(e.bookingId) || {}
+      const typeId = String(typeOfRoom.get(row.roomId || row.room_id) || '')
+      const t = types.get(typeId) || { revenue: 0, bookings: new Set<string>() }
+      t.revenue = toCents(t.revenue + e.amount)
+      t.bookings.add(e.bookingId)
+      types.set(typeId, t)
+      const from = row.source === 'online' ? 'online' : 'reception'
+      source[from] = toCents(source[from] + e.amount)
+    }
+    const roomRevenueTotal = sum(roomEntries)
+    const totalRevenue = sum(entries)
 
-      const depositInRangeStr = (fromStr: string, toStr?: string): number =>
-        depositBookings.reduce((sum, b) => {
-          const created = (b.createdAt || '').slice(0, 10)
-          if (!created) return sum
-          if (created < fromStr) return sum
-          if (toStr && created > toStr) return sum
-          return sum + getDepositAmount(b)
-        }, 0)
-
-      // Debug logging
-      console.log('[AnalyticsService] Total bookings:', bookings.length)
-      console.log('[AnalyticsService] Revenue bookings (confirmed/checked-in/out):', revenueBookings.length)
-      if (revenueBookings.length > 0) {
-        console.log('[AnalyticsService] Sample booking:', {
-          status: revenueBookings[0].status,
-          amount: revenueBookings[0].amount,
-          source: revenueBookings[0].source,
-          payment: revenueBookings[0].payment
-        })
-      }
-
-      // b.amount is already discount-netted (effectiveAmount from getAllBookings).
-      // Do NOT fall back to gross totalPrice: for a fully-discounted (net-zero)
-      // booking b.amount is 0, and the old `|| b.totalPrice` re-introduced the
-      // gross price, over-counting exactly those bookings.
-      let baseRoomRevenueTotal = revenueBookings.reduce(
-        (sum, b) => sum + Number(b.amount || 0),
-        0
-      )
-
-      // Total deposits collected on confirmed bookings (cash already received)
-      const depositRevenueTotal = depositBookings.reduce(
-        (sum, b) => inRequestedRange(b.createdAt) ? sum + getDepositAmount(b) : sum, 0)
-
-      // Additional revenue from booking charges
-      const additionalRevenueByCategory: Record<string, number> = {}
-      let roomExtensionRevenueTotal = 0
-      let otherChargesTotal = 0
-
-      for (const c of chargesForRequest) {
-        const amt = Number(c.amount || 0)
-        const cat = c.category || 'other'
-        
-        if (cat === 'room_extension') {
-          roomExtensionRevenueTotal += amt
-        } else {
-          otherChargesTotal += amt
-        }
-        
-        additionalRevenueByCategory[cat] = (additionalRevenueByCategory[cat] || 0) + amt
-      }
-
-      // Standalone sales
-      const standaloneSalesTotal = salesForRequest.reduce(
-        (sum: number, s: any) => sum + Number(s.amount || 0), 0
-      )
-      for (const s of salesForRequest) {
-        const cat = s.category || 'other'
-        additionalRevenueByCategory[cat] = (additionalRevenueByCategory[cat] || 0) + Number(s.amount || 0)
-      }
-
-      // Final aggregated tracks
-      const roomRevenueTotal = baseRoomRevenueTotal + roomExtensionRevenueTotal
-      const servicesRevenueTotal = otherChargesTotal + standaloneSalesTotal
-      const additionalChargesTotal = roomExtensionRevenueTotal + otherChargesTotal
-
-      const totalRevenue = roomRevenueTotal + servicesRevenueTotal + depositRevenueTotal
-
-      // Revenue by period
-      const today = new Date().toISOString().split('T')[0]
-      const thisWeekStart = startOfWeek(new Date(), { weekStartsOn: 1 })
-      const thisMonthStart = new Date()
-      thisMonthStart.setDate(1)
-      const lastMonthStart = new Date()
-      lastMonthStart.setMonth(lastMonthStart.getMonth() - 1, 1)
-      const lastMonthEnd = new Date()
-      lastMonthEnd.setDate(0)
-      const thisYearStart = new Date()
-      thisYearStart.setMonth(0, 1)
-      const lastYearStart = new Date()
-      lastYearStart.setFullYear(lastYearStart.getFullYear() - 1, 0, 1)
-      const lastYearEnd = new Date()
-      lastYearEnd.setFullYear(lastYearEnd.getFullYear() - 1, 11, 31)
-
-      // Helper: room revenue only for a set of bookings (no charges — charges counted separately below)
-      const bookingRoomRev = (bks: any[]) =>
-        bks.reduce((sum, b) => sum + Number(b.amount || 0), 0)
-
-      // Helper: standalone sales revenue within a date range
-      const salesInRange = (from: string, to?: string) =>
-        (allStandaloneSales || []).reduce((sum: number, s: any) => {
-          const sd = s.saleDate || s.sale_date || ''
-          if (sd < from) return sum
-          if (to && sd > to) return sum
-          return sum + Number(s.amount || 0)
-        }, 0)
-
-      // Helper: booking charges created within a date range (filter by createdAt)
-      // Uses date-only slicing (YYYY-MM-DD) for correct comparison against timestamps,
-      // matching the same logic as the "Additional Revenue Sources" card.
-      const chargesInRange = (from: string, to?: string, categoryMode?: 'extensions_only' | 'services_only') =>
-        (allChargesRaw || []).reduce((sum: number, c: any) => {
-          const cd = c.createdAt || c.created_at || ''
-          if (!cd) return sum
-          const cdDate = cd.slice(0, 10) // YYYY-MM-DD only
-          if (cdDate < from) return sum
-          if (to && cdDate > to) return sum
-          
-          const cat = c.category || 'other'
-          if (categoryMode === 'extensions_only' && cat !== 'room_extension') return sum
-          if (categoryMode === 'services_only' && cat === 'room_extension') return sum
-          
-          return sum + Number(c.amount || 0)
-        }, 0)
-
-      const thisWeekEnd  = endOfWeek(new Date(), { weekStartsOn: 1 })
-      const thisMonthEnd = endOfMonth(new Date())
-      const thisYearEnd  = endOfYear(new Date())
-
-      const todayStr          = today
-      const weekStartStr      = thisWeekStart.toISOString().split('T')[0]
-      const weekEndStr        = thisWeekEnd.toISOString().split('T')[0]
-      const monthStartStr     = thisMonthStart.toISOString().split('T')[0]
-      const monthEndStr       = thisMonthEnd.toISOString().split('T')[0]
-      const lastMonthStartStr = lastMonthStart.toISOString().split('T')[0]
-      const lastMonthEndStr   = lastMonthEnd.toISOString().split('T')[0]
-      const yearStartStr      = thisYearStart.toISOString().split('T')[0]
-      const yearEndStr        = thisYearEnd.toISOString().split('T')[0]
-      const lastYearStartStr  = lastYearStart.toISOString().split('T')[0]
-      const lastYearEndStr    = lastYearEnd.toISOString().split('T')[0]
-
-      const revenueByPeriod = {
-        today: bookingRoomRev(revenueBookings.filter(b => b.dates.checkIn === todayStr))
-          + depositInRangeStr(todayStr, todayStr)
-          + chargesInRange(todayStr, todayStr, 'extensions_only')
-          + chargesInRange(todayStr, todayStr, 'services_only')
-          + salesInRange(todayStr, todayStr),
-
-        thisWeek: bookingRoomRev(revenueBookings.filter(b => {
-            const ci = new Date(b.dates.checkIn)
-            return ci >= thisWeekStart && ci <= thisWeekEnd
-          }))
-          + depositInRange(thisWeekStart, thisWeekEnd)
-          + chargesInRange(weekStartStr, weekEndStr, 'extensions_only')
-          + chargesInRange(weekStartStr, weekEndStr, 'services_only')
-          + salesInRange(weekStartStr, weekEndStr),
-
-        thisMonth: bookingRoomRev(revenueBookings.filter(b => {
-            const ci = new Date(b.dates.checkIn)
-            return ci >= thisMonthStart && ci <= thisMonthEnd
-          }))
-          + depositInRange(thisMonthStart, thisMonthEnd)
-          + chargesInRange(monthStartStr, monthEndStr, 'extensions_only')
-          + chargesInRange(monthStartStr, monthEndStr, 'services_only')
-          + salesInRange(monthStartStr, monthEndStr),
-
-        lastMonth: bookingRoomRev(revenueBookings.filter(b => {
-            const checkIn = new Date(b.dates.checkIn)
-            return checkIn >= lastMonthStart && checkIn <= lastMonthEnd
-          }))
-          + depositInRange(lastMonthStart, lastMonthEnd)
-          + chargesInRange(lastMonthStartStr, lastMonthEndStr, 'extensions_only')
-          + chargesInRange(lastMonthStartStr, lastMonthEndStr, 'services_only')
-          + salesInRange(lastMonthStartStr, lastMonthEndStr),
-
-        thisYear: bookingRoomRev(revenueBookings.filter(b => {
-            const ci = new Date(b.dates.checkIn)
-            return ci >= thisYearStart && ci <= thisYearEnd
-          }))
-          + depositInRange(thisYearStart, thisYearEnd)
-          + chargesInRange(yearStartStr, yearEndStr, 'extensions_only')
-          + chargesInRange(yearStartStr, yearEndStr, 'services_only')
-          + salesInRange(yearStartStr, yearEndStr),
-
-        lastYear: bookingRoomRev(revenueBookings.filter(b => {
-            const checkIn = new Date(b.dates.checkIn)
-            return checkIn >= lastYearStart && checkIn <= lastYearEnd
-          }))
-          + depositInRange(lastYearStart, lastYearEnd)
-          + chargesInRange(lastYearStartStr, lastYearEndStr, 'extensions_only')
-          + chargesInRange(lastYearStartStr, lastYearEndStr, 'services_only')
-          + salesInRange(lastYearStartStr, lastYearEndStr),
-      }
-
-      // Revenue by room type
-      const roomTypeMap = new Map<string, string>()
-      roomTypes.forEach((rt: any) => {
-        roomTypeMap.set(rt.id, rt.name)
-      })
-
-      // Build property -> roomType mapping
-      const propertyTypeByRoomNumber = new Map<string, string>()
-      properties.forEach((p: any) => {
-        if (p.roomNumber && p.propertyTypeId) {
-          propertyTypeByRoomNumber.set(p.roomNumber, p.propertyTypeId)
-        }
-      })
-
-      const revenueByType = new Map<string, { revenue: number; count: number }>()
-      revenueBookings.forEach(b => {
-        // Try to resolve room type ID
-        let typeId = b.roomType
-        const typeIdFromProperty = propertyTypeByRoomNumber.get(b.roomNumber)
-        if (typeIdFromProperty) {
-          typeId = typeIdFromProperty
-        }
-
-        const current = revenueByType.get(typeId) || { revenue: 0, count: 0 }
-        revenueByType.set(typeId, {
-          revenue: current.revenue + Number(b.amount || 0),
-          count: current.count + 1
-        })
-      })
-
-      const revenueByRoomType = Array.from(revenueByType.entries()).map(
-        ([typeId, data]) => ({
-          roomTypeId: typeId,
-          roomTypeName: roomTypeMap.get(typeId) || typeId,
-          revenue: data.revenue,
-          bookingCount: data.count,
-          percentage: roomRevenueTotal > 0 ? (data.revenue / roomRevenueTotal) * 100 : 0
-        })
-      ).sort((a, b) => b.revenue - a.revenue)
-
-      // Revenue by payment method — split-aware helpers
-      const normalizePayMethod = (raw: string): string => {
-        const s = (raw || '').trim().toLowerCase()
-        if (s === 'cash') return 'cash'
-        if (s === 'mobile_money' || s === 'mobile money' || s.includes('mobile') || s.includes('momo')) return 'mobile_money'
-        if (s === 'card' || s.includes('card') || s.includes('credit') || s.includes('debit')) return 'card'
-        return 'not_paid'
-      }
-
-      // Returns all (method, amount) pairs for a booking, handling splits
-      const getPaySplits = (b: any): Array<{ method: string; amount: number }> => {
-        if (b.paymentSplits && b.paymentSplits.length > 0) {
-          return b.paymentSplits
-            .map((s: any) => ({ method: normalizePayMethod(s.method), amount: Number(s.amount) || 0 }))
-            .filter((s: any) => s.method && s.method !== 'not_paid')
-        }
-        const m = normalizePayMethod(b.paymentMethod || b.payment?.method || (b as any).payment_method || '')
-        return m && m !== 'not_paid' ? [{ method: m, amount: Number(b.amount || 0) }] : []
-      }
-
-      // Like getPaySplits but uses the deposit amount (amountPaid) for non-split bookings
-      const getDepositPaySplits = (b: any): Array<{ method: string; amount: number }> => {
-        const depositAmt = getDepositAmount(b)
-        if (b.paymentSplits && b.paymentSplits.length > 0) {
-          return b.paymentSplits
-            .map((s: any) => ({ method: normalizePayMethod(s.method), amount: Number(s.amount) || 0 }))
-            .filter((s: any) => s.method && s.method !== 'not_paid')
-        }
-        const m = normalizePayMethod(b.paymentMethod || b.payment?.method || (b as any).payment_method || '')
-        return m && m !== 'not_paid' ? [{ method: m, amount: depositAmt }] : []
-      }
-
-      let _cash = 0, _cashCount = 0, _mobileMoney = 0, _momoCount = 0, _card = 0, _cardCount = 0
-      let _notPaid = 0, _notPaidCount = 0
-      for (const b of revenueBookings) {
-        const splts = getPaySplits(b)
-        const bCharges = chargesByBookingId.get(b.id) || []
-        // Room price — distribute by splits or mark not_paid
-        if (splts.length === 0) { _notPaid += Number(b.amount || 0); _notPaidCount++ }
-        else {
-          for (const s of splts) {
-            if      (s.method === 'cash')         { _cash += s.amount; _cashCount++ }
-            else if (s.method === 'mobile_money') { _mobileMoney += s.amount; _momoCount++ }
-            else if (s.method === 'card')         { _card += s.amount; _cardCount++ }
-          }
-        }
-        // Each charge uses its own payment method if set; otherwise fall back proportional to booking splits
-        const splitsSum = splts.reduce((s: number, p: any) => s + p.amount, 0)
-        for (const c of bCharges) {
-          const amt = Number(c.amount || 0)
-          const cPm = decodeChargePaymentMethod(c.notes).toLowerCase()
-          if (cPm === 'cash' || cPm === 'mobile_money' || cPm === 'card') {
-            if      (cPm === 'cash')         { _cash += amt; _cashCount++ }
-            else if (cPm === 'mobile_money') { _mobileMoney += amt; _momoCount++ }
-            else if (cPm === 'card')         { _card += amt; _cardCount++ }
-          } else if (splts.length > 0) {
-            // Fall back: distribute proportionally across booking splits
-            for (const s of splts) {
-              const proportion = splitsSum > 0 ? s.amount / splitsSum : 1 / splts.length
-              const portionAmt = amt * proportion
-              if      (s.method === 'cash')         { _cash += portionAmt; _cashCount++ }
-              else if (s.method === 'mobile_money') { _mobileMoney += portionAmt; _momoCount++ }
-              else if (s.method === 'card')         { _card += portionAmt; _cardCount++ }
-            }
-          } else {
-            _notPaid += amt
-          }
-        }
-      }
-      // Standalone sales — add to the payment method buckets
-      for (const s of (allStandaloneSales || [])) {
-        const amt = Number((s as any).amount || 0)
-        const pm = ((s as any).paymentMethod || (s as any).payment_method || '').toLowerCase()
-        if      (pm === 'cash')         { _cash += amt; _cashCount++ }
-        else if (pm === 'mobile_money') { _mobileMoney += amt; _momoCount++ }
-        else if (pm === 'card')         { _card += amt; _cardCount++ }
-      }
-      // Deposits on confirmed bookings — add by the method used at booking time
-      for (const b of depositBookings) {
-        const splts = getDepositPaySplits(b)
-        if (splts.length === 0) { _notPaid += getDepositAmount(b); _notPaidCount++ }
-        else {
-          for (const s of splts) {
-            if      (s.method === 'cash')         { _cash += s.amount; _cashCount++ }
-            else if (s.method === 'mobile_money') { _mobileMoney += s.amount; _momoCount++ }
-            else if (s.method === 'card')         { _card += s.amount; _cardCount++ }
-          }
-        }
-      }
-
-      const revenueByPaymentMethod = {
-        cash: _cash,         mobileMoney: _mobileMoney,  card: _card,         notPaid: _notPaid,
-        cashCount: _cashCount, mobileMonetyCount: _momoCount, cardCount: _cardCount, notPaidCount: _notPaidCount,
-      }
-
-      // Per-period payment method breakdown helper (split-aware, includes charges + deposits)
-      const payBreakdown = (bks: any[], salesFrom?: string, salesTo?: string, depositsFrom?: Date, depositsTo?: Date) => {
-        let c = 0, cN = 0, m = 0, mN = 0, k = 0, kN = 0
-        // Deposits whose createdAt falls in the period
-        if (depositsFrom && depositsTo) {
-          for (const b of depositBookings) {
-            const created = new Date(b.createdAt || '')
-            if (isNaN(created.getTime())) continue
-            if (created < depositsFrom || created > depositsTo) continue
-            const splts = getDepositPaySplits(b)
-            for (const s of splts) {
-              if      (s.method === 'cash')         { c += s.amount; cN++ }
-              else if (s.method === 'mobile_money') { m += s.amount; mN++ }
-              else if (s.method === 'card')         { k += s.amount; kN++ }
-            }
-          }
-        }
-        for (const b of bks) {
-          const splts = getPaySplits(b)
-          const bCharges = chargesByBookingId.get(b.id) || []
-          if (splts.length === 0) continue
-          const splitsSum = splts.reduce((s: number, p: any) => s + p.amount, 0)
-          // Room price splits
-          for (const s of splts) {
-            if      (s.method === 'cash')         { c += s.amount; cN++ }
-            else if (s.method === 'mobile_money') { m += s.amount; mN++ }
-            else if (s.method === 'card')         { k += s.amount; kN++ }
-          }
-          // Charges — use own payment method if set, else proportional fallback
-          for (const cc of bCharges) {
-            const amt = Number(cc.amount || 0)
-            const cPm = decodeChargePaymentMethod(cc.notes).toLowerCase()
-            if (cPm === 'cash' || cPm === 'mobile_money' || cPm === 'card') {
-              if      (cPm === 'cash')         { c += amt; cN++ }
-              else if (cPm === 'mobile_money') { m += amt; mN++ }
-              else if (cPm === 'card')         { k += amt; kN++ }
-            } else {
-              for (const s of splts) {
-                const proportion = splitsSum > 0 ? s.amount / splitsSum : 1 / splts.length
-                const portionAmt = amt * proportion
-                if      (s.method === 'cash')         { c += portionAmt; cN++ }
-                else if (s.method === 'mobile_money') { m += portionAmt; mN++ }
-                else if (s.method === 'card')         { k += portionAmt; kN++ }
-              }
-            }
-          }
-        }
-        // Add standalone sales in the period
-        for (const s of (allStandaloneSales || [])) {
-          const sd = (s as any).saleDate || (s as any).sale_date || ''
-          if (salesFrom && sd < salesFrom) continue
-          if (salesTo && sd > salesTo) continue
-          const amt = Number((s as any).amount || 0)
-          const pm = ((s as any).paymentMethod || '').toLowerCase()
-          if      (pm === 'cash')         { c += amt; cN++ }
-          else if (pm === 'mobile_money') { m += amt; mN++ }
-          else if (pm === 'card')         { k += amt; kN++ }
-        }
-        return { cash: c, cashCount: cN, mobileMoney: m, mobileMonetyCount: mN, card: k, cardCount: kN }
-      }
-      const weekBks  = revenueBookings.filter(b => new Date(b.dates.checkIn) >= thisWeekStart)
-      const monthBks = revenueBookings.filter(b => new Date(b.dates.checkIn) >= thisMonthStart)
-      const yearBks  = revenueBookings.filter(b => new Date(b.dates.checkIn) >= thisYearStart)
-      const revenueByPaymentMethodByPeriod = {
-        thisWeek:  payBreakdown(weekBks,  thisWeekStart.toISOString().split('T')[0], undefined, thisWeekStart, thisWeekEnd),
-        thisMonth: payBreakdown(monthBks, thisMonthStart.toISOString().split('T')[0], undefined, thisMonthStart, thisMonthEnd),
-        thisYear:  payBreakdown(yearBks,  thisYearStart.toISOString().split('T')[0], undefined, thisYearStart, thisYearEnd),
-      }
-
-      // Revenue by source
-      const revenueBySource = {
-        online: revenueBookings
-          .filter(b => b.source === 'online')
-          .reduce((sum, b) => sum + Number(b.amount || 0), 0),
-
-        reception: revenueBookings
-          .filter(b => b.source === 'reception')
-          .reduce((sum, b) => sum + Number(b.amount || 0), 0)
-      }
-
-      // Calculate ADR and RevPAR
-      const totalRooms = new Set(
-        properties.map((p: any) => String(p.roomNumber || '').trim()).filter(Boolean)
-      ).size
-
-      const totalNights = revenueBookings.reduce((sum, b) => {
-        const checkIn = new Date(b.dates.checkIn)
-        const checkOut = new Date(b.dates.checkOut)
-        const nights = Math.max(
-          1,
-          Math.ceil((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24))
-        )
-        return sum + nights
-      }, 0)
-
-      const averageDailyRate = totalNights > 0 ? totalRevenue / totalNights : 0
-      const revenuePerAvailableRoom = totalRooms > 0 ? totalRevenue / totalRooms : 0
-
-      // Daily revenue history (last 30 days)
-      const dailyRevenueHistory = []
-      for (let i = 29; i >= 0; i--) {
-        const date = new Date()
-        date.setDate(date.getDate() - i)
-        const dateStr = date.toISOString().split('T')[0]
-
-        const dayBookings = revenueBookings.filter(b => b.dates.checkIn === dateStr)
-        const dayRevenue = dayBookings.reduce((sum, b) => sum + Number(b.amount || 0), 0)
-          + chargesInRange(dateStr, dateStr)
-          + depositInRangeStr(dateStr, dateStr)
-        const daySales = (allStandaloneSales || []).reduce((sum: number, s: any) => {
-          const sd = s.saleDate || s.sale_date || ''
-          return sd === dateStr ? sum + Number(s.amount || 0) : sum
-        }, 0)
-
-        dailyRevenueHistory.push({
-          date: dateStr,
-          revenue: dayRevenue + daySales,
-          bookingCount: dayBookings.length
-        })
-      }
-
+    const dailyRevenueHistory = Array.from({ length: 30 }, (_, i) => {
+      const date = hotelDay(new Date(now.getTime() - (29 - i) * 86400000))
       return {
-        totalRevenue,
-        roomRevenueTotal,
-        servicesRevenueTotal,
-        roomExtensionRevenueTotal,
-        standaloneSalesTotal,
-        additionalRevenueByCategory,
-        revenueByPeriod,
-        revenueByRoomType,
-        revenueByPaymentMethod,
-        revenueByPaymentMethodByPeriod,
-        revenueBySource,
-        averageDailyRate,
-        revenuePerAvailableRoom,
-        dailyRevenueHistory,
-        bookings: revenueBookings
+        date,
+        revenue: sum(inRange(date, date)),
+        bookingCount: data.bookings.filter((b: any) =>
+          ['checked-in', 'checked-out'].includes(b.status) && hotelDay(b.checkIn || b.check_in) === date).length,
       }
-    } catch (error) {
-      console.error('Failed to calculate revenue analytics:', error)
-      throw error
+    })
+
+    const rates = roomRates(from, to, data)
+    return {
+      totalRevenue,
+      roomRevenueTotal,
+      servicesRevenueTotal: toCents(totalRevenue - roomRevenueTotal),
+      roomExtensionRevenueTotal: additionalRevenueByCategory.room_extension || 0,
+      standaloneSalesTotal: sum(entries.filter((e) => e.kind === 'sale')),
+      additionalRevenueByCategory,
+      revenueByPeriod: {
+        today: total({ from: today, to: today }),
+        thisWeek: total(week),
+        thisMonth: total(month),
+        lastMonth: total(lastMonth),
+        thisYear: total(year),
+        lastYear: total(lastYear),
+      },
+      revenueByRoomType: [...types.entries()].map(([id, t]) => ({
+        roomTypeId: id,
+        roomTypeName: String(typeName.get(id) || 'Other'),
+        revenue: t.revenue,
+        bookingCount: t.bookings.size,
+        percentage: roomRevenueTotal > 0 ? (t.revenue / roomRevenueTotal) * 100 : 0,
+      })).sort((a, b) => b.revenue - a.revenue),
+      revenueByPaymentMethod: byMethod(entries),
+      revenueByPaymentMethodByPeriod: {
+        thisWeek: byMethod(inRange(week.from, week.to)),
+        thisMonth: byMethod(inRange(month.from, month.to)),
+        thisYear: byMethod(inRange(year.from, year.to)),
+      },
+      revenueBySource: source,
+      averageDailyRate: rates.adr,
+      revenuePerAvailableRoom: rates.revPAR,
+      roomNightsSold: rates.nightsSold,
+      dailyRevenueHistory,
+      bookings: (shared?.bookings ?? []).filter((b: any) => ['checked-in', 'checked-out'].includes(b.status)),
     }
   }
 
@@ -615,7 +197,7 @@ class AnalyticsService {
       const [properties, roomTypes] = shared
         ? [shared.properties, shared.roomTypes]
         : await Promise.all([
-            db.properties.listAll(),
+            db.properties.listAll({ strict: true }),
             db.roomTypes.listAll()
           ])
 
@@ -795,7 +377,7 @@ class AnalyticsService {
    */
   async getGuestAnalytics(shared?: AnalyticsSharedData): Promise<GuestAnalytics> {
     try {
-      const guests = shared?.guests ?? await db.guests.listAll()
+      const guests = shared?.guests ?? await db.guests.listAll({ strict: true })
       const bookings = shared?.bookings ?? await bookingEngine.getAllBookings()
 
       const totalGuests = guests.length
@@ -844,6 +426,12 @@ class AnalyticsService {
       }
 
       // Top guests by revenue
+      // What each booking brought in, extras included, as on the Guests page.
+      const taken = new Map<string, number>()
+      for (const e of revenueEntries(ALL_TIME.from, ALL_TIME.to, await this.revenueData(shared))) {
+        if (e.bookingId) taken.set(e.bookingId, toCents((taken.get(e.bookingId) || 0) + e.amount))
+      }
+      const takenOn = (b: any) => taken.get(b.remoteId || b.id) || 0
       const guestRevenueMap = new Map<string, {
         id: string
         name: string
@@ -866,7 +454,7 @@ class AnalyticsService {
           const nights = Math.max(1, Math.ceil((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24)))
 
           if (existing) {
-            existing.totalRevenue += Number(b.amount || 0)
+            existing.totalRevenue += takenOn(b)
             existing.bookingCount += 1
             existing.totalNights += nights
             if (b.dates.checkIn > existing.lastVisit) {
@@ -877,7 +465,7 @@ class AnalyticsService {
               id: email,
               name: b.guest.fullName,
               email: b.guest.email,
-              totalRevenue: Number(b.amount || 0),
+              totalRevenue: takenOn(b),
               bookingCount: 1,
               lastVisit: b.dates.checkIn,
               totalNights: nights
@@ -903,7 +491,7 @@ class AnalyticsService {
         : 0
 
       const median = allGuestRevenues.length > 0
-        ? allGuestRevenues[Math.floor(allGuestRevenues.length / 2)]
+        ? (allGuestRevenues[Math.floor((allGuestRevenues.length - 1) / 2)] + allGuestRevenues[Math.floor(allGuestRevenues.length / 2)]) / 2
         : 0
 
       const top10PercentCount = Math.ceil(allGuestRevenues.length * 0.1)
@@ -1002,13 +590,12 @@ class AnalyticsService {
         ? (cancelledBookings / (totalBookings + cancelledBookings)) * 100
         : 0
 
-      // RevPOR (Revenue per Occupied Room)
-      const revPOR = occupancyAnalytics.occupiedRooms > 0
-        ? revenueAnalytics.totalRevenue / occupancyAnalytics.occupiedRooms
-        : 0
+      // RevPOR: everything taken, per room-night sold
+      const nightsSold = revenueAnalytics.roomNightsSold || 0
+      const revPOR = nightsSold > 0 ? toCents(revenueAnalytics.totalRevenue / nightsSold) : 0
 
       // Room status distribution
-      const rooms = shared?.properties ?? await db.properties.listAll()
+      const rooms = shared?.properties ?? await db.properties.listAll({ strict: true })
 
       const roomStatusDistribution = {
         available: rooms.filter((r: any) => r.status === 'available').length,

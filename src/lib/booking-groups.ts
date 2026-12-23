@@ -19,6 +19,8 @@
  * calls into bookingEngine for the actual booking rows.
  */
 
+import { groupTotalsOf, shareGroupTotals } from '@/lib/payment-events'
+import { toCents } from '@/lib/money'
 import { db, auth } from '@/lib/db'
 import { bookingEngine, type LocalBooking } from '@/services/booking-engine'
 import type { BookingGroup, BillingContact, AdditionalCharge, GroupDiscount } from '@/types'
@@ -311,6 +313,14 @@ export async function createBookingGroup(
   // before/after the migration lands is still addressable by one id either way.
   const groupId = groupRowId || crypto.randomUUID()
 
+  // A discount or charge on the whole reservation is stored on the primary
+  // room, so each room also carries its own share: without it, check-out asks
+  // for the discount back and the reports lose the extra charges.
+  const totals = groupTotalsOf({ additionalCharges, discount })
+  const shares = totals.discount || totals.charges
+    ? shareGroupTotals(rooms.map((r) => Number(r.bookingData.amount) || 0), totals)
+    : null
+
   const created: LocalBooking[] = []
   try {
     for (let i = 0; i < rooms.length; i++) {
@@ -322,6 +332,7 @@ export async function createBookingGroup(
         billingContact,
         suppressConfirmationEmail: options.confirmation === 'group',
         ...(i === 0 ? { additionalCharges, discount } : {}),
+        ...(shares ? { discountShare: shares[i].discount, chargesShare: shares[i].charges } : {}),
       }
       const booking = await bookingEngine.createBooking(bookingWithGroup as any)
       created.push(booking)
@@ -410,6 +421,8 @@ export async function removeGroupMember(bookingId: string): Promise<RemoveGroupM
   }
 
   const result = await bookingEngine.removeFromGroup(bookingId)
+  // The discount now belongs to the rooms that are left.
+  await shareGroupBilling(groupId).catch((err) => console.error('[booking-groups] Could not re-share the group discount:', err))
   if (result.newPrimaryId) {
     try {
       const groupRow = await db.bookingGroups.get(groupId).catch(() => null)
@@ -468,20 +481,53 @@ export async function updateGroupMeta(groupId: string, updates: UpdateGroupMetaI
   } catch (err) {
     if (!isMissingSchema(err)) console.warn('[booking-groups] Failed to update booking_groups row:', err)
   }
+  await shareGroupBilling(groupId, updates)
+}
 
+/**
+ * Store each room's share of the group's discount and extra charges. Call it
+ * whenever a room's price, or which rooms are in the group, changes.
+ */
+export async function shareGroupBilling(groupId: string, updates: UpdateGroupMetaInput = {}): Promise<void> {
   const members = await getGroupMembers(groupId)
   const primary = pickPrimary(members)
   if (!primary) return
 
-  const existingSpecialReq = primary.special_requests || primary.specialRequests || ''
   const existingData = parseGroupData(primary) || {}
-  const mergedData = {
+  const mergedData: any = {
     ...existingData,
     ...(updates.billingContact !== undefined ? { billingContact: updates.billingContact } : {}),
     ...(updates.additionalCharges !== undefined ? { additionalCharges: updates.additionalCharges } : {}),
-    ...(updates.discount !== undefined ? { discount: updates.discount } : {}),
+    ...('discount' in updates ? { discount: updates.discount } : {}),
   }
-  const cleanSpecialReq = existingSpecialReq.replace(/<!-- GROUP_DATA:.*? -->/g, '').trim()
-  const newSpecialReq = `${cleanSpecialReq}\n\n<!-- GROUP_DATA:${JSON.stringify(mergedData)} -->`
-  await db.bookings.update(primary.id, { specialRequests: newSpecialReq })
+
+  // Share the totals over the rooms still in the group, so the balance asked
+  // at each room's check-out adds up to the group's invoice.
+  const billed = members.filter((m) => m.status !== 'cancelled')
+  const prices = billed.map((m) => Number(m.totalPrice) || 0)
+  const before = groupTotalsOf(existingData)
+  // "10% off" follows the rooms: worked out afresh, not kept from the day it was given.
+  if (mergedData.discount?.type === 'percentage') {
+    const base = prices.reduce((s, p) => s + p, 0) + groupTotalsOf(mergedData).charges
+    mergedData.discount = { ...mergedData.discount, amount: toCents(base * (Number(mergedData.discount.value) || 0) / 100) }
+  }
+  const totals = groupTotalsOf(mergedData)
+  const shares = new Map(shareGroupTotals(prices, totals).map((share, i) => [billed[i].id, share]))
+  const hasShares = !!(before.discount || before.charges || totals.discount || totals.charges)
+  if (hasShares) mergedData.subtotal = prices.reduce((s, p) => s + p, 0)
+
+  if (!hasShares && Object.keys(updates).length === 0) return
+
+  for (const member of members) {
+    const isPrimary = member.id === primary.id
+    if (!isPrimary && !hasShares) continue
+    const share = shares.get(member.id) || { discount: 0, charges: 0 }
+    const data = {
+      ...(isPrimary ? mergedData : parseGroupData(member) || {}),
+      ...(hasShares ? { discountShare: share.discount, chargesShare: share.charges } : {}),
+    }
+    const notes: string = member.special_requests || member.specialRequests || ''
+    const rest = notes.replace(/<!-- GROUP_DATA:.*? -->/g, '').trim()
+    await db.bookings.update(member.id, { specialRequests: `${rest}\n\n<!-- GROUP_DATA:${JSON.stringify(data)} -->` })
+  }
 }

@@ -8,6 +8,7 @@
  */
 
 import { supabase } from './supabase'
+import { keepBookingRecords } from './payment-events'
 
 // ---------------------------------------------------------------------------
 // Table-update pub/sub
@@ -229,7 +230,12 @@ function createTableWrapper(tableName: string) {
       return count ?? null
     },
 
-    async listAll(options: { where?: Record<string, any>; orderBy?: Record<string, any>; pageSize?: number } = {}) {
+    /**
+     * `strict` is for money: a table that cannot be read throws instead of
+     * passing for an empty one, and pages are read in id order, because without
+     * an order the database may repeat or skip rows between pages.
+     */
+    async listAll(options: { where?: Record<string, any>; orderBy?: Record<string, any>; pageSize?: number; strict?: boolean } = {}) {
       const pageSize = options.pageSize ?? 1000
 
       const buildBaseQuery = () => {
@@ -264,6 +270,7 @@ function createTableWrapper(tableName: string) {
             })
           }
         }
+        if (options.strict) query = query.order('id', { ascending: true })
         return query
       }
 
@@ -283,6 +290,7 @@ function createTableWrapper(tableName: string) {
         return all.map(convertToCamelCase)
       } catch (err) {
         console.error(`[SupabaseDB] listAll error for ${tableName}:`, err)
+        if (options.strict) throw err
         return []
       }
     },
@@ -340,6 +348,26 @@ function createTableWrapper(tableName: string) {
 
     async update(id: string, updates: Record<string, any>) {
       const snakeUpdates = convertToSnakeCase(updates)
+
+      // A booking's payments live inside its notes, so notes are never written
+      // without looking at what they replace. If that cannot be read the write
+      // is refused: a failed save can be retried, erased payments cannot.
+      if (tableName === 'bookings' && snakeUpdates.special_requests !== undefined) {
+        const { data: current, error: readError } = await supabase
+          .from('bookings')
+          .select('special_requests')
+          .eq('id', id)
+          .single()
+        if (readError) {
+          console.error('[SupabaseDB] Booking notes not saved; could not read the current ones:', readError)
+          throw readError
+        }
+        const { notes, restored } = keepBookingRecords(current?.special_requests, snakeUpdates.special_requests)
+        if (restored.length > 0) {
+          console.warn(`[SupabaseDB] Kept records a booking update would have erased (${id}):`, restored.join(', '))
+          snakeUpdates.special_requests = notes
+        }
+      }
 
       const { data, error } = await supabase
         .from(tableName)

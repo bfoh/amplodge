@@ -3,7 +3,9 @@ import { bookingChargesService } from './booking-charges-service'
 import { BookingCharge } from '@/types'
 import { sendTransactionalEmail } from '@/services/email-service'
 import { formatCurrencySync } from '@/lib/utils'
-import { totalCollected } from '@/lib/payment-events'
+import { totalCollected, groupShareOf, parseGroupData } from '@/lib/payment-events'
+import { toCents } from '@/lib/money'
+import { amountPaidOf, roomPriceAfterDiscount } from './booking-payment-service'
 
 interface InvoiceData {
   invoiceNumber: string
@@ -136,8 +138,28 @@ export async function createInvoiceData(
     // Fetch additional charges for this booking. When the caller already has the
     // charges (e.g. an onsite booking that is not yet persisted), use those and
     // skip the DB lookup that would otherwise return nothing.
-    const additionalCharges = options?.additionalCharges
-      ?? await bookingChargesService.getChargesForBooking(booking.id)
+    const notes: string = booking.specialRequests || (booking as any).special_requests || ''
+    const share = groupShareOf(notes, Number(booking.totalPrice) || 0)
+    let additionalCharges: BookingCharge[]
+    if (options?.additionalCharges) {
+      additionalCharges = options.additionalCharges
+    } else {
+      additionalCharges = [...await bookingChargesService.getChargesForBooking(booking.id)]
+      // Extras put on the reservation when it was made are kept in its notes,
+      // not with the charges, and were missing from the final invoice.
+      if (share.charges > 0) {
+        const reservation: any = parseGroupData(notes)
+        const lines = reservation?.groupId
+          ? [{ description: 'Share of group charges', amount: share.charges }]
+          : reservation.additionalCharges
+        for (const [i, line] of lines.entries()) {
+          additionalCharges.push({
+            id: `reservation-${i}`, bookingId: booking.id, description: line.description || 'Extra',
+            category: 'other', quantity: 1, unitPrice: Number(line.amount) || 0, amount: Number(line.amount) || 0,
+          } as BookingCharge)
+        }
+      }
+    }
     const additionalChargesTotal = additionalCharges.reduce((sum, c) => sum + (c.amount || 0), 0)
 
     const invoiceNumber = `INV-${Date.now()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`
@@ -187,48 +209,21 @@ export async function createInvoiceData(
       throw new Error('Check-out date cannot be before check-in date')
     }
 
-    // Parse specialRequests for discount data
-    let discount: { type: 'percentage' | 'fixed', value: number, amount: number } | undefined
-    let discountAmount = 0
-
-    if (booking.specialRequests && booking.specialRequests.includes('<!-- GROUP_DATA:')) {
-      try {
-        const jsonMatch = booking.specialRequests.match(/<!-- GROUP_DATA:(.*?) -->/)
-        if (jsonMatch && jsonMatch[1]) {
-          const groupData = JSON.parse(jsonMatch[1])
-          if (groupData.discount) {
-            discount = groupData.discount
-            discountAmount = discount.amount
-          }
-        }
-      } catch (e) {
-        console.error('Failed to parse booking metadata for discount:', e)
-      }
-    }
-
-    // Fallback: Check for direct discountAmount column (used by single booking check-in)
-    if (discountAmount === 0 && (booking as any).discountAmount) {
-      discountAmount = Number((booking as any).discountAmount) || 0
-      if (discountAmount > 0) {
-        discount = {
-          type: 'fixed',
-          value: discountAmount,
-          amount: discountAmount
-        }
-      }
-    }
-
     // Room price from booking (already tax inclusive)
-    const roomTotal = booking.totalPrice
+    const roomTotal = Number(booking.totalPrice ?? b.total_price ?? 0) || 0
 
-    // For PERCENTAGE discounts, recompute the amount against the CURRENT base so
-    // the displayed "X%" always matches the deduction. The stored amount is
-    // frozen at booking time and goes stale after a stay extension / added
-    // charge. Fixed discounts keep their stored amount.
-    if (discount?.type === 'percentage') {
-      discountAmount = (roomTotal + additionalChargesTotal) * (discount.value / 100)
-      discount = { ...discount, amount: discountAmount }
-    }
+    // Two discounts can apply: one given on the reservation when it was made
+    // (this room's share of it, for a group) and one given at check-in. The
+    // bill takes off exactly what check-out takes off, so they always agree.
+    const reservation: any = parseGroupData(notes)
+    const atCheckIn = Math.max(0, roomTotal - roomPriceAfterDiscount(booking))
+    const discountAmount = toCents(share.discount + atCheckIn)
+    const discount: { type: 'percentage' | 'fixed', value: number, amount: number } | undefined = discountAmount <= 0
+      ? undefined
+      : reservation?.discount?.type === 'percentage' && atCheckIn === 0
+        && Math.abs((roomTotal + additionalChargesTotal) * (reservation.discount.value / 100) - discountAmount) < 0.02
+        ? { type: 'percentage', value: reservation.discount.value, amount: discountAmount }
+        : { type: 'fixed', value: discountAmount, amount: discountAmount }
 
     // Grand total calculation
     // Grand Total = Room Total + Additional Charges - Discount
@@ -1171,18 +1166,9 @@ export async function createPreInvoiceData(booking: BookingWithDetails, roomDeta
   const invoiceData = await createInvoiceData(booking, roomDetails)
 
   // Extract payment tracking data from booking or specialRequests
-  let amountPaid = booking.amountPaid || 0
-  let paymentStatus: 'full' | 'part' | 'pending' = booking.paymentStatus || 'pending'
-  if (!amountPaid && booking.specialRequests) {
-    const pm = booking.specialRequests.match(/<!-- PAYMENT_DATA:(.*?) -->/)
-    if (pm) {
-      try {
-        const pd = JSON.parse(pm[1])
-        amountPaid = pd.amountPaid || 0
-        paymentStatus = pd.paymentStatus || 'pending'
-      } catch { /* ignore */ }
-    }
-  }
+  const amountPaid = amountPaidOf(booking)
+  const paymentStatus: 'full' | 'part' | 'pending' = amountPaid <= 0 ? 'pending'
+    : amountPaid >= invoiceData.charges.total ? 'full' : 'part'
 
   // Determine status
   const status = paymentStatus === 'full' ? 'paid' as const
@@ -1611,7 +1597,10 @@ export interface GroupInvoiceData {
   }
 }
 
-export async function createGroupInvoiceData(bookings: BookingWithDetails[], billingContact: any): Promise<GroupInvoiceData> {
+export async function createGroupInvoiceData(allRooms: BookingWithDetails[], billingContact: any): Promise<GroupInvoiceData> {
+  // A cancelled room is not billed, unless the whole reservation was cancelled.
+  const kept = allRooms.filter((b) => b.status !== 'cancelled')
+  const bookings = kept.length > 0 ? kept : allRooms
   console.log('📊 [GroupInvoiceData] Creating group invoice data with real hotel information...')
 
   try {
@@ -1632,7 +1621,7 @@ export async function createGroupInvoiceData(bookings: BookingWithDetails[], bil
     // Extract group-level billing metadata (Charges & Discounts)
     // This is stored on the FIRST booking (primary booking)
     // Note: We check both isPrimaryBooking (from our metadata) and fall back to first booking
-    const primaryBooking = bookings.find(b => {
+    const primaryBooking = allRooms.find(b => {
       // Check both camelCase (from our code) and snake_case (from DB)
       const specialReqField = (b as any).specialRequests || (b as any).special_requests
       if (!specialReqField) return false
@@ -1736,8 +1725,31 @@ export async function createGroupInvoiceData(bookings: BookingWithDetails[], bil
     // displayed "X%" matches the deduction (stored amount goes stale after a
     // stay extension / added charge). Fixed discounts keep their stored amount.
     if (groupDiscount?.type === 'percentage') {
-      discountAmount = (totalRoomsCost + groupChargesTotal) * (groupDiscount.value / 100)
-      groupDiscount = { ...groupDiscount, amount: discountAmount }
+      const shares = bookings.map((b: any) => parseGroupData(b.specialRequests || b.special_requests) as any)
+      discountAmount = shares.some((d) => d?.discountShare != null)
+        ? toCents(shares.reduce((sum, d) => sum + (Number(d?.discountShare) || 0), 0))
+        : (totalRoomsCost + groupChargesTotal) * (groupDiscount.value / 100)
+      // Rooms can have charges added after the discount was agreed; the "X%"
+      // label is only shown while it matches what is taken off.
+      const exact = Math.abs((totalRoomsCost + groupChargesTotal) * (groupDiscount.value / 100) - discountAmount) < 0.02
+      groupDiscount = exact
+        ? { ...groupDiscount, amount: discountAmount }
+        : { type: 'fixed', value: discountAmount, amount: discountAmount }
+    }
+    // Discounts given on single rooms at check-in come off the bill as well.
+    let roomDiscounts = toCents(bookings.reduce(
+      (sum, b) => sum + Math.max(0, (Number(b.totalPrice) || 0) - roomPriceAfterDiscount(b)), 0))
+    // Older groups can hold one discount twice, on the group and on a room. What
+    // the group paid shows it: a discount cannot take the bill below that.
+    const stamped = bookings.some((b: any) => (parseGroupData(b.specialRequests || b.special_requests) as any)?.discountShare != null)
+    if (discountAmount > 0 && !stamped) {
+      const billed = totalRoomsCost + groupChargesTotal - discountAmount
+      const paid = totalCollected(bookings as any[])
+      if (paid > 0) roomDiscounts = Math.min(roomDiscounts, Math.max(0, toCents(billed - paid)))
+    }
+    if (roomDiscounts > 0) {
+      discountAmount = toCents(discountAmount + roomDiscounts)
+      groupDiscount = { type: 'fixed', value: discountAmount, amount: discountAmount }
     }
 
     // 2. Calculate Grand Total: Room Line Totals + Group Level Charges - Discount

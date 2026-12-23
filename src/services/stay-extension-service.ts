@@ -1,5 +1,7 @@
 import { db, auth } from '@/lib/db'
 import { bookingChargesService } from './booking-charges-service'
+import { effectiveRoomPrice } from './booking-payment-service'
+import { paidSoFar, setAmountPaid } from '@/lib/payment-events'
 
 export interface ExtensionResult {
     success: boolean
@@ -341,25 +343,9 @@ class StayExtensionService {
      */
     private async recordExtensionPayment(bookingId: string, amount: number): Promise<void> {
         const booking: any = await db.bookings.get(bookingId)
-        const specialReq: string = booking?.special_requests || booking?.specialRequests || ''
-
-        const match = specialReq.match(/<!-- PAYMENT_DATA:(.*?) -->/)
-        let payment: any = { amountPaid: 0, paymentStatus: 'pending', perRoom: true }
-        if (match?.[1]) {
-            try {
-                payment = { ...payment, ...JSON.parse(match[1]) }
-            } catch { /* keep defaults */ }
-        }
-
-        const updated = {
-            ...payment,
-            amountPaid: Math.round(((Number(payment.amountPaid) || 0) + amount) * 100) / 100,
-            perRoom: true,
-        }
-        const comment = `<!-- PAYMENT_DATA:${JSON.stringify(updated)} -->`
-        const specialRequests = match
-            ? specialReq.replace(/<!-- PAYMENT_DATA:.*? -->/, comment)
-            : `${specialReq}\n\n${comment}`.trim()
+        if (!booking) throw new Error(`Booking ${bookingId} not found`)
+        const specialReq: string = booking.special_requests || booking.specialRequests || ''
+        const specialRequests = setAmountPaid(specialReq, paidSoFar(specialReq) + amount, effectiveRoomPrice(booking))
 
         await db.bookings.update(bookingId, { specialRequests })
     }

@@ -17,6 +17,7 @@ import {
     removeGroupMember,
     cancelGroup as cancelGroupService,
     updateGroupMeta,
+    shareGroupBilling,
 } from '@/lib/booking-groups'
 import type { BookingGroup, AdditionalCharge } from '@/types'
 import {
@@ -51,7 +52,8 @@ import {
 } from '@/components/ui/alert-dialog'
 import { CheckInDialog } from '@/components/dialogs/CheckInDialog'
 import { CheckOutPaymentFields, buildCheckOutPayment, type CheckOutPayment } from '@/components/CheckOutPaymentFields'
-import { recordBookingPayment, outstandingBalance } from '@/services/booking-payment-service'
+import { bookingChargesService } from '@/services/booking-charges-service'
+import { recordBookingPayment, outstandingBalance, amountPaidOf, effectiveRoomPrice } from '@/services/booking-payment-service'
 
 interface GroupManageDialogProps {
     open: boolean
@@ -73,6 +75,8 @@ interface GroupMember {
     checkIn: string
     checkOut: string
     totalPrice: number
+    discountAmount: number
+    finalAmount: number | null
     amountPaid: number
     paymentStatus: 'full' | 'part' | 'pending'
     status: string
@@ -135,7 +139,9 @@ function toGroupMember(b: any, guestMap: Map<string, any>, propertyMap: Map<stri
         checkIn: b.checkIn,
         checkOut: b.checkOut,
         totalPrice: b.totalPrice || 0,
-        amountPaid,
+        discountAmount: Number(b.discountAmount ?? b.discount_amount) || 0,
+        finalAmount: b.finalAmount ?? b.final_amount ?? null,
+        amountPaid: amountPaidOf(b),
         paymentStatus,
         status: b.status,
         isPrimary,
@@ -483,6 +489,17 @@ export function GroupManageDialog({
     // through the same payment capture every other check-out surface uses.
     const [checkOutMember, setCheckOutMember] = useState<GroupMember | null>(null)
     const [checkOutAmount, setCheckOutAmount] = useState<string>('')
+    /** Extras on that room; null until they are read, so no balance is shown short of them. */
+    const [checkOutCharges, setCheckOutCharges] = useState<number | null>(null)
+    useEffect(() => {
+        setCheckOutCharges(null)
+        if (!checkOutMember) return
+        let current = true
+        bookingChargesService.getChargesForBooking(checkOutMember.id)
+            .then(list => { if (current) setCheckOutCharges(list.reduce((s, c) => s + (Number(c.amount) || 0), 0)) })
+            .catch(() => toast.error('Could not load the bill. Close this window and try again.'))
+        return () => { current = false }
+    }, [checkOutMember])
     const [checkOutMethod, setCheckOutMethod] = useState<string>('cash')
 
     const handleCheckOut = async (member: GroupMember, payment?: CheckOutPayment) => {
@@ -505,6 +522,7 @@ export function GroupManageDialog({
                     })
                 } catch (payErr) {
                     console.error('[GroupManageDialog] Failed to record check-out payment:', payErr)
+                    toast.error('The payment was not saved. Write it down and tell a manager.', { duration: 15000 })
                 }
             }
 
@@ -558,6 +576,9 @@ export function GroupManageDialog({
                     checkIn: m.checkIn,
                     checkOut: m.checkOut,
                     totalPrice: m.totalPrice,
+                    discountAmount: m.discountAmount,
+                    finalAmount: m.finalAmount,
+                    status: m.status,
                     createdAt: m.createdAt,
                     special_requests: m.specialRequests,
                     room: {
@@ -677,11 +698,17 @@ export function GroupManageDialog({
             // Update the booking's own GUEST_SNAPSHOT rather than the shared
             // guests table — this booking's display name/email changes, but
             // no other booking sharing the same guestId is affected.
-            const cleanSpecialReq = editMember.specialRequests.replace(/<!-- GUEST_SNAPSHOT:.*? -->/g, '').trim()
+            // Start from the stored notes: this window's copy may predate a
+            // payment taken since it opened.
+            const stored: any = await db.bookings.get(editMember.id)
+            if (!stored) throw new Error('This booking no longer exists')
+            const storedNotes: string = stored.specialRequests || stored.special_requests || ''
+            const cleanSpecialReq = storedNotes.replace(/<!-- GUEST_SNAPSHOT:.*? -->/g, '').trim()
             const newSnapshot = { name: editGuestName.trim(), email: editGuestEmail.trim() || editMember.guestEmail || '', phone: editMember.guestPhone || '' }
             bookingUpdates.specialRequests = `${cleanSpecialReq}\n\n<!-- GUEST_SNAPSHOT:${JSON.stringify(newSnapshot)} -->`
 
             await db.bookings.update(editMember.id, bookingUpdates)
+            if (bookingUpdates.totalPrice != null) await shareGroupBilling(groupId)
 
             setMembers(prev => prev.map(m =>
                 m.id === editMember.id
@@ -1166,8 +1193,8 @@ export function GroupManageDialog({
             {/* Check-out — confirms the room and records the money taken for it */}
             {checkOutMember && (() => {
                 const balanceDue = outstandingBalance(
-                    { ...checkOutMember, totalPrice: checkOutMember.totalPrice, amountPaid: checkOutMember.amountPaid },
-                    0
+                    checkOutMember,
+                    checkOutCharges ?? 0
                 )
                 return (
                     <Dialog open={!!checkOutMember} onOpenChange={(o) => !o && setCheckOutMember(null)}>
@@ -1179,8 +1206,14 @@ export function GroupManageDialog({
                             <div className="space-y-3 py-2">
                                 <div className="flex justify-between text-sm">
                                     <span className="text-muted-foreground">Room total</span>
-                                    <span className="font-medium">{formatCurrencySync(checkOutMember.totalPrice, currency)}</span>
+                                    <span className="font-medium">{formatCurrencySync(effectiveRoomPrice(checkOutMember), currency)}</span>
                                 </div>
+                                {!!checkOutCharges && (
+                                    <div className="flex justify-between text-sm">
+                                        <span className="text-muted-foreground">Extra charges</span>
+                                        <span className="font-medium">{formatCurrencySync(checkOutCharges, currency)}</span>
+                                    </div>
+                                )}
                                 <div className="flex justify-between text-sm">
                                     <span className="text-muted-foreground">Already paid</span>
                                     <span className="font-medium text-green-700">{formatCurrencySync(checkOutMember.amountPaid, currency)}</span>
@@ -1210,7 +1243,7 @@ export function GroupManageDialog({
                                         checkOutMember,
                                         buildCheckOutPayment(balanceDue, checkOutAmount, checkOutMethod)
                                     )}
-                                    disabled={checkingOutId === checkOutMember.id}
+                                    disabled={checkingOutId === checkOutMember.id || checkOutCharges === null}
                                 >
                                     {checkingOutId === checkOutMember.id ? 'Checking out…' : 'Confirm Check-Out'}
                                 </Button>

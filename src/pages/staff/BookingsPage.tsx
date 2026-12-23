@@ -21,7 +21,8 @@ import {
 } from "../../components/ui/alert-dialog"
 import { Plus, Calendar, User, Home, Search, Trash2, Users, QrCode, ExternalLink, Smartphone, Printer, BookOpen, X, Loader2, Pencil } from 'lucide-react'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { buildBookingPaymentEvent, appendPaymentEvent, parsePaymentEvents, aggregateMethodTotals } from '@/lib/payment-events'
+import { shareGroupBilling } from '@/lib/booking-groups'
+import { buildBookingPaymentEvent, appendPaymentEvent, parseGroupData, parsePaymentEvents, aggregateMethodTotals, paidSoFar, setAmountPaid } from '@/lib/payment-events'
 import { ClockStatusWarning } from '@/components/ClockStatusWarning'
 import { QRCodeSVG } from 'qrcode.react'
 import { db, auth } from '@/lib/db'
@@ -482,16 +483,13 @@ export function BookingsPage() {
         // (<!-- PAYMENT_DATA:... -->, <!-- GROUP_DATA:... -->, etc) so the
         // edit doesn't blow away payment events, group attribution, or guest
         // snapshots. The visible portion is replaced with the user's new notes.
-        let preservedMeta = ''
-        try {
-          const existing: any = await db.bookings.get(editingContext.remoteBookingId)
-          const raw: string = existing?.specialRequests || existing?.special_requests || ''
-          // Capture all <!-- ... --> comment blocks and re-emit them at the top.
-          const meta = raw.match(/<!--[\s\S]*?-->/g) || []
-          preservedMeta = meta.join('')
-        } catch {
-          // Ignore lookup failure — write notes-only is fine as fallback.
-        }
+        // If they cannot be read the edit fails: saving without them would
+        // erase the booking's payments.
+        const existing: any = await db.bookings.get(editingContext.remoteBookingId)
+        if (!existing) throw new Error('This booking no longer exists')
+        const existingNotes: string = existing.specialRequests || existing.special_requests || ''
+        // Capture all <!-- ... --> comment blocks and re-emit them at the top.
+        const preservedMeta = (existingNotes.match(/<!--[\s\S]*?-->/g) || []).join('')
 
         // Re-stamp the booking-stage payment event with whatever the edit form
         // now shows. Without this, editing a booking's payment fields wrote
@@ -507,15 +505,29 @@ export function BookingsPage() {
         // "prior payment received" banner reads that comment directly (not
         // the events), so leaving a stale one would show the wrong
         // already-paid amount at check-in after an edit.
-        const metaWithoutStaleData = preservedMeta.replace(/<!-- PAYMENT_DATA:.*? -->/g, '')
-        const freshPaymentData = `<!-- PAYMENT_DATA:${JSON.stringify({
-          amountPaid: bookingPayload.amountPaid,
-          paymentStatus: bookingPayload.paymentStatus,
-        })} -->`
-        const metaWithFreshEvents = bookingEvent
-          ? appendPaymentEvent(metaWithoutStaleData, bookingEvent)
-          : metaWithoutStaleData
-        const composedSpecialRequests = metaWithFreshEvents + freshPaymentData + (formData.notes || '')
+        //
+        // The form edits only the booking-stage payment. Money taken later (at
+        // check-in, or for an extension) is carried over on top of it.
+        const existingEvents = parsePaymentEvents(preservedMeta)
+        const oldBookingEvent = existingEvents.find(e => e.stage === 'booking')
+        const paidLater = existingEvents.length > 0
+          ? Math.max(0, paidSoFar(preservedMeta) - (Number(oldBookingEvent?.amount) || 0))
+          : 0
+        // Changed to "Later": the old deposit is set to zero, not left counting.
+        // The same amount keeps its original date and collector: editing a
+        // booking's notes must not move its deposit to today, or to the editor.
+        const stampedEvent = (bookingEvent && oldBookingEvent && Number(oldBookingEvent.amount) === bookingEvent.amount
+          ? { ...bookingEvent, staffId: oldBookingEvent.staffId, staffName: oldBookingEvent.staffName, paidAt: oldBookingEvent.paidAt }
+          : bookingEvent)
+          ?? (oldBookingEvent ? { ...oldBookingEvent, amount: 0, method: '', splits: undefined } : null)
+        const metaWithFreshEvents = stampedEvent
+          ? appendPaymentEvent(preservedMeta, stampedEvent)
+          : preservedMeta
+        const composedSpecialRequests = setAmountPaid(
+          metaWithFreshEvents,
+          (Number(bookingPayload.amountPaid) || 0) + paidLater,
+          Number(formData.totalPrice) || 0
+        ) + (formData.notes || '')
 
         // Only columns that actually exist on the bookings table — see
         // src/services/booking-engine.ts createBooking for the canonical list.
@@ -533,6 +545,9 @@ export function BookingsPage() {
         }
 
         await db.bookings.update(editingContext.remoteBookingId, updatePayload)
+        // A new price changes how a group's discount divides over its rooms.
+        const editedGroup = parseGroupData(existingNotes)?.groupId
+        if (editedGroup) await shareGroupBilling(editedGroup)
 
         toast.success('Booking updated successfully')
         setDialogOpen(false)
@@ -721,7 +736,9 @@ export function BookingsPage() {
         derivedPaymentStatus = derivedAmountPaid >= booking.totalPrice && booking.totalPrice > 0
           ? 'full'
           : derivedAmountPaid > 0 ? 'part' : 'pending'
-      } else {
+      } else if (existingEvents.length === 0) {
+        // With later payments on record but no deposit, PAYMENT_DATA is those
+        // payments; showing it here would record them a second time.
         const pdMatch = rawNotes.match(/<!-- PAYMENT_DATA:(.*?) -->/)
         if (pdMatch) {
           try {

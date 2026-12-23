@@ -22,6 +22,8 @@ function table(name: string) {
   const rows = () => store[name]
   return {
     async list(options: any = {}) {
+      // Lets a suite see what happens when a table cannot be read.
+      if ((globalThis as any).__FAIL_TABLE__ === name) throw new Error(`${name}: read failed`)
       let out = rows().slice()
       const where = options.where || {}
       for (const [k, v] of Object.entries(where)) {

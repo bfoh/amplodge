@@ -16,6 +16,7 @@ import { useCurrency } from '@/hooks/use-currency'
 import { BookingCharge } from '@/types'
 import { bookingChargesService, CHARGE_CATEGORIES } from '@/services/booking-charges-service'
 import { calculateNights } from '@/lib/display'
+import { amountPaidOf, effectiveRoomPrice } from '@/services/booking-payment-service'
 import { CheckOutPaymentFields, buildCheckOutPayment, type CheckOutPayment } from '@/components/CheckOutPaymentFields'
 
 export type { CheckOutPayment }
@@ -44,6 +45,7 @@ export function CheckOutDialog({
     const { currency } = useCurrency()
     const [charges, setCharges] = useState<BookingCharge[]>([])
     const [loading, setLoading] = useState(false)
+    const [loadFailed, setLoadFailed] = useState(false)
     // What the guest hands over now. Prefilled with the outstanding balance —
     // the common case — but editable, because staff sometimes take a different
     // figure and the amount recorded must be the amount actually collected.
@@ -56,12 +58,15 @@ export function CheckOutDialog({
             setCollectedAmount('')
             setCollectedMethod(booking.paymentMethod || booking.payment_method || booking.payment?.method || 'cash')
             setLoading(true)
+            setLoadFailed(false)
             const bookingId = booking.remoteId || booking.id || booking._id
             bookingChargesService.getChargesForBooking(bookingId)
                 .then(data => setCharges(data))
                 .catch(err => {
                     console.error('Failed to fetch checkout charges:', err)
                     setCharges([])
+                    setLoadFailed(true)
+                    toast.error('Could not load the bill. Close this window and try again.')
                 })
                 .finally(() => setLoading(false))
         } else {
@@ -75,22 +80,9 @@ export function CheckOutDialog({
     // Bill the DISCOUNTED room price: a discount granted at check-in lives in
     // discountAmount/finalAmount, and charging totalPrice here asked the guest
     // for money that had already been written off.
-    const grossRoomCost = Number(booking.totalPrice || 0)
-    const bookingDiscount = Number(booking.discountAmount ?? booking.discount_amount ?? 0)
-    const storedFinal = booking.finalAmount ?? booking.final_amount
-    const roomCost = bookingDiscount > 0
-        ? (storedFinal != null && storedFinal !== '' ? Math.max(0, Number(storedFinal)) : Math.max(0, grossRoomCost - bookingDiscount))
-        : grossRoomCost
+    const roomCost = effectiveRoomPrice(booking)
     const chargesTotal = charges.reduce((sum, c) => sum + (c.amount || 0), 0)
-    const priorAmountPaid = (() => {
-        if (booking.amountPaid) return booking.amountPaid
-        const sr = booking.special_requests || booking.specialRequests || ''
-        const pm = sr.match?.(/<!-- PAYMENT_DATA:(.*?) -->/)
-        if (pm) {
-            try { return JSON.parse(pm[1]).amountPaid || 0 } catch { return 0 }
-        }
-        return 0
-    })()
+    const priorAmountPaid = amountPaidOf(booking)
     const priorPaymentStatus = (() => {
         if (booking.paymentStatus) return booking.paymentStatus
         const sr = booking.special_requests || booking.specialRequests || ''
@@ -257,7 +249,7 @@ export function CheckOutDialog({
                     </Button>
                     <Button
                         onClick={() => onConfirm(buildCheckOutPayment(remainingBalance, collectedAmount, collectedMethod))}
-                        disabled={processing || loading}
+                        disabled={processing || loading || loadFailed}
                     >
                         {processing ? 'Processing...' : 'Confirm Check-Out'}
                     </Button>

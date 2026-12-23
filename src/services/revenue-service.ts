@@ -6,12 +6,13 @@
  * Grand revenue = room prices + booking charges + standalone sales.
  */
 
-import { db, auth } from '@/lib/db'
+import { db } from '@/lib/db'
 import { startOfWeek, endOfWeek, format, subWeeks, addDays, parseISO } from 'date-fns'
-import { standaloneSalesService } from './standalone-sales-service'
-import type { StandaloneSale, ActivityLog } from '@/types'
+import { effectiveRoomPrice, roomPriceAfterDiscount } from './booking-payment-service'
+import { toCents } from '@/lib/money'
+import type { StandaloneSale } from '@/types'
 import { CHARGE_CATEGORIES } from './booking-charges-service'
-import { parsePaymentEvents, computeStaffAttributedRevenue, computeStaffAttributedByMethod, aggregateMethodTotals, parseGroupData, buildLegacyGroupBatches } from '@/lib/payment-events'
+import { PLACEHOLDER_NAMES, parsePaymentEvents, paidSoFar, allocateRoomRevenue, aggregateMethodTotals, parseGroupData, groupTotalsOf, shareGroupTotals, buildLegacyGroupBatches, type PaymentEvent } from '@/lib/payment-events'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -184,511 +185,426 @@ function normalizePaymentMethod(raw: string): string {
 
 // ─── Booking Data ─────────────────────────────────────────────────────────────
 
+/** Everything ever dated; pass these as a period to mean "all time". */
+export const ALL_TIME = { from: '0000-01-01', to: '9999-12-31' }
+
 /**
- * Internal calculator that processes pre-fetched data for a specific staff member.
+ * The hotel's calendar day for a stored date or timestamp, as YYYY-MM-DD.
+ *
+ * Ghana is UTC+0, so the UTC day IS the hotel's day. Using the viewer's own
+ * clock put the same payment in different weeks depending on where the page
+ * was opened.
  */
+export function hotelDay(raw: unknown): string {
+  const text = raw instanceof Date ? raw.toISOString() : String(raw ?? '').trim()
+  if (!text) return ''
+  if (/(Z|[+-]\d{2}(:?\d{2})?)$/.test(text) && text.length > 10) {
+    const d = new Date(text)
+    if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10)
+  }
+  return text.slice(0, 10)
+}
+
+/** One amount of money: which booking, who took it, on which day, how. */
+export interface RevenueEntry {
+  kind: 'room' | 'charge' | 'sale'
+  /** The booking, or '' for a walk-in sale. */
+  bookingId: string
+  /** Canonical staff id; '' when the record names nobody. */
+  owner: string
+  day: string
+  amount: number
+  /** By method; empty when none was recorded. */
+  byMethod: Record<string, number>
+  category: string
+  source: any
+}
+
+interface BookingFacts {
+  row: any
+  /** What the room is worth after discounts, with its share of group charges. */
+  worth: number
+  events: PaymentEvent[]
+  fallbackMethod: string
+}
+
+interface RevenueIndex {
+  identities: StaffIdentities
+  bookings: BookingFacts[]
+  worthById: Map<string, number>
+  entries: RevenueEntry[]
+}
+
+const indexes = new WeakMap<StaffRevenueSharedData, RevenueIndex>()
+
+/**
+ * Turn the stored data into dated, owned amounts of money — once.
+ *
+ * Each amount appears exactly once, with one owner and one day, before any
+ * report asks about any week or person. A report is then only a filter and a
+ * sum, so no payment can be counted in two weeks or on two people, and the
+ * staff figures always add up to the hotel's.
+ */
+function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
+  const cached = indexes.get(shared)
+  if (cached) return cached
+
+  const identities = collectStaffIdentities(shared)
+  const { resolve } = identities
+  const guestMap = new Map((shared.guests || []).map((g: any) => [g.id, g]))
+
+  // The same stay entered twice: keep the row that got furthest.
+  const priority: Record<string, number> = {
+    'checked-out': 5, 'checked-in': 4, 'confirmed': 3, 'reserved': 2, 'cancelled': 1,
+  }
+  const rows: any[] = []
+  const seen = new Map<string, number>()
+  for (const b of (shared.bookings || [])) {
+    const guest: any = guestMap.get(b.guestId || b.guest_id)
+    const guestKey = (guest?.email || guest?.name || '').trim().toLowerCase()
+    const day = (d: any) => String(d || '').split('T')[0]
+    const key = `${b.roomId || b.room_id || ''}|${day(b.checkIn || b.check_in)}|${day(b.checkOut || b.check_out)}|${guestKey}`
+    const at = seen.get(key)
+    if (at === undefined) {
+      seen.set(key, rows.length)
+      rows.push(b)
+    } else if ((priority[b.status] || 0) > (priority[rows[at].status] || 0)) {
+      rows[at] = b
+    }
+  }
+
+  const cancelled = new Set((shared.bookings || []).filter((b: any) => b.status === 'cancelled').map((b: any) => b.id))
+  const chargesTotal = new Map<string, number>()
+  for (const c of (shared.chargesRaw || [])) {
+    const id = c.bookingId || c.booking_id || ''
+    chargesTotal.set(id, (chargesTotal.get(id) || 0) + (Number(c.amount) || 0))
+  }
+
+  const groupShares = legacyGroupShares(shared.bookings || [])
+  const batches = buildLegacyGroupBatches(rows)
+  const entries: RevenueEntry[] = []
+  const bookings: BookingFacts[] = []
+  const worthById = new Map<string, number>()
+
+  for (const b of rows) {
+    const notes: string = b.special_requests || b.specialRequests || ''
+    const events = parsePaymentEvents(notes).filter(Boolean)
+    const share = groupShares.get(b.id)
+    let worth = effectiveRoomPrice(b)
+    if (share) {
+      // Only an estimate, so a payment recorded for this room outranks it. It
+      // was taken with the discount already off, and staff sometimes entered
+      // the group's discount on a room as well: estimating took it off twice.
+      const undiscounted = Math.max(0, toCents(roomPriceAfterDiscount(b) + share.charges))
+      const ownRecord = events.length > 0 || /<!-- PAYMENT_DATA:[^>]*"perRoom":true/.test(notes)
+      const recorded = ownRecord ? paidSoFar(notes) : 0
+      worth = Math.max(0, toCents(undiscounted - share.discount), Math.min(undiscounted, recorded))
+    }
+    const splits = parsePaymentSplits(b)
+    const fallbackMethod = normalizePaymentMethod(splits
+      ? splits.reduce((a, x) => (x.amount > a.amount ? x : a), splits[0]).method
+      : b.paymentMethod || b.payment_method || b.payment?.method || '')
+    worthById.set(b.id, worth)
+    bookings.push({ row: b, worth, events, fallbackMethod })
+
+    // A cancelled booking earns nothing: its deposit is refunded.
+    if (b.status === 'cancelled') continue
+    const stayed = b.status === 'checked-in' || b.status === 'checked-out'
+    if (events.length === 0 && !stayed && b.status !== 'confirmed') continue
+
+    let legacyStatus: 'full' | 'part' | 'pending' = 'pending'
+    let legacyPaid = 0
+    if (events.length === 0) {
+      try {
+        const pd = JSON.parse(notes.match(/<!-- PAYMENT_DATA:(.*?) -->/)?.[1] || '{}')
+        legacyStatus = pd.paymentStatus || b.paymentStatus || b.payment_status || 'pending'
+        // A figure stamped on every room of a group is brought back to this
+        // room's part; anything else is already its own.
+        const batch = batches.get(b.id)
+        legacyPaid = batch && batch.subtotal > 0
+          ? toCents((worth / batch.subtotal) * batch.amount)
+          : Number(pd.amountPaid) || Number(b.amountPaid ?? b.amount_paid ?? 0) || 0
+        if (legacyStatus === 'pending' && legacyPaid > 0) legacyStatus = 'part'
+      } catch { /* an unreadable record counts as nothing recorded */ }
+    }
+
+    // Money with no payment record behind it has no date of its own: it goes
+    // to the day the stay began, or for a deposit the day it was booked.
+    const undated = stayed ? hotelDay(b.checkIn || b.check_in) : hotelDay(b.createdAt || b.created_at)
+    const shares = allocateRoomRevenue({
+      events: events.map((e) => ({
+        ...e,
+        method: normalizePaymentMethod(e.method),
+        splits: e.splits?.map((x) => ({ method: normalizePaymentMethod(x.method), amount: Number(x.amount) || 0 })),
+      })),
+      price: worth,
+      status: b.status,
+      createdBy: resolve(b.createdBy || b.created_by, b.createdByName || b.created_by_name),
+      checkInBy: resolve(b.checkInBy || b.check_in_by, b.checkInByName || b.check_in_by_name),
+      checkOutBy: resolve(b.checkOutBy || b.check_out_by, b.checkOutByName || b.check_out_by_name),
+      fallbackMethod,
+      legacyPaid,
+      legacyStatus,
+      chargesTotal: chargesTotal.get(b.id) || 0,
+    })
+    for (const x of shares) {
+      entries.push({
+        kind: 'room', bookingId: b.id, owner: resolve(x.staffId, x.staffName),
+        day: hotelDay(x.paidAt) || undated, amount: x.amount, byMethod: x.byMethod, category: 'room', source: b,
+      })
+    }
+  }
+
+  // An extra counts on the day it was added, whichever week its stay began in.
+  for (const c of (shared.chargesRaw || [])) {
+    const bookingId = c.bookingId || c.booking_id || ''
+    if (cancelled.has(bookingId)) continue
+    const amount = Number(c.amount) || 0
+    const method = chargeMethod(c)
+    entries.push({
+      kind: 'charge', bookingId, owner: resolve(c.createdBy || c.created_by, c.createdByName || c.created_by_name),
+      day: hotelDay(c.createdAt || c.created_at), amount, byMethod: method ? { [method]: amount } : {},
+      category: c.category || 'other', source: c,
+    })
+  }
+  for (const sale of (shared.standaloneSales || []) as any[]) {
+    const amount = Number(sale.amount) || 0
+    const method = normalizePaymentMethod(sale.paymentMethod || sale.payment_method || '')
+    entries.push({
+      kind: 'sale', bookingId: '', owner: resolve(sale.staffId || sale.staff_id, sale.staffName || sale.staff_name),
+      day: hotelDay(sale.saleDate || sale.sale_date || sale.createdAt || sale.created_at), amount,
+      byMethod: method ? { [method]: amount } : {}, category: sale.category || 'other', source: sale,
+    })
+  }
+
+  const index = { identities, bookings, worthById, entries }
+  indexes.set(shared, index)
+  return index
+}
+
+/**
+ * Group discounts and charges saved before each room carried its own share:
+ * spread them over the rooms booked together with the primary one, which is
+ * how the money was divided when it was taken.
+ */
+function legacyGroupShares(bookings: any[]): Map<string, { discount: number; charges: number }> {
+  const groups = new Map<string, Array<{ row: any; data: any; at: number }>>()
+  for (const row of bookings) {
+    const data: any = parseGroupData(row.special_requests || row.specialRequests)
+    if (!data?.groupId) continue
+    if (!groups.has(data.groupId)) groups.set(data.groupId, [])
+    groups.get(data.groupId)!.push({ row, data, at: new Date(row.createdAt || row.created_at || 0).getTime() || 0 })
+  }
+  const shares = new Map<string, { discount: number; charges: number }>()
+  for (const members of groups.values()) {
+    if (members.some((m) => m.data.discountShare != null || m.data.chargesShare != null)) continue
+    const primary = members.find((m) => {
+      const t = groupTotalsOf(m.data)
+      return t.discount > 0 || t.charges > 0
+    })
+    if (!primary) continue
+    const totals = groupTotalsOf(primary.data)
+    const sitting = members.filter((m) => Math.abs(m.at - primary.at) <= 30 * 60 * 1000)
+    const prices = sitting.map((m) => Number(m.row.totalPrice ?? m.row.total_price ?? 0) || 0)
+    // Rooms since taken out of the group had their part of the discount too.
+    const missing = Math.max(0, toCents((Number(primary.data.subtotal) || 0) - prices.reduce((s, p) => s + p, 0)))
+    const split = shareGroupTotals([...prices, missing], totals)
+    sitting.forEach((m, i) => shares.set(m.row.id, split[i]))
+  }
+  return shares
+}
+
+/** The method a charge was paid with: its own column, else the older note. */
+function chargeMethod(c: any): string {
+  return normalizePaymentMethod(c.paymentMethod || c.payment_method || decodeChargePaymentMethod(c.notes))
+}
+
+/** Every amount taken from `from` to `to` (YYYY-MM-DD, inclusive). */
+export function revenueEntries(from: string, to: string, shared: StaffRevenueSharedData): RevenueEntry[] {
+  return indexRevenue(shared).entries.filter((e) => e.day && e.day >= from && e.day <= to)
+}
+
+/** What each booking's room is worth after every discount, by booking id. */
+export function bookingWorths(shared: StaffRevenueSharedData): Map<string, number> {
+  return indexRevenue(shared).worthById
+}
+
+/** Everything each guest has been credited with paying, by guest id. */
+export function revenueByGuest(shared: StaffRevenueSharedData): Map<string, number> {
+  const guestOf = new Map((shared.bookings || []).map((b: any) => [b.id, b.guestId || b.guest_id || '']))
+  const totals = new Map<string, number>()
+  for (const e of indexRevenue(shared).entries) {
+    const guest = guestOf.get(e.bookingId)
+    if (guest) totals.set(guest, toCents((totals.get(guest) || 0) + e.amount))
+  }
+  return totals
+}
+
+/**
+ * Average room rate and revenue per available room.
+ *
+ * Both are per night: room money (stay extensions included, since their nights
+ * are) over nights sold, and the same money over every room-night the hotel
+ * had to sell. Nights still to come are left out.
+ */
+export function roomRates(from: string, to: string, shared: StaffRevenueSharedData): { adr: number; revPAR: number; nightsSold: number } {
+  const dayNumber = (day: string) => Math.round(Date.parse(`${day}T00:00:00Z`) / 86400000)
+  const extensions = new Map<string, number>()
+  for (const c of (shared.chargesRaw || [])) {
+    if (c.category !== 'room_extension') continue
+    const id = c.bookingId || c.booking_id || ''
+    extensions.set(id, (extensions.get(id) || 0) + (Number(c.amount) || 0))
+  }
+  const stays = indexRevenue(shared).bookings
+    .filter(({ row }) => row.status === 'checked-in' || row.status === 'checked-out')
+    .map(({ row, worth }) => {
+      const start = dayNumber(hotelDay(row.checkIn || row.check_in))
+      const nights = Math.max(1, dayNumber(hotelDay(row.checkOut || row.check_out)) - start)
+      return { start, nights, rate: (worth + (extensions.get(row.id) || 0)) / nights }
+    })
+    .filter((x) => Number.isFinite(x.start) && Number.isFinite(x.nights))
+  if (stays.length === 0) return { adr: 0, revPAR: 0, nightsSold: 0 }
+
+  const today = dayNumber(hotelDay(new Date()))
+  const first = Math.max(from > '1970' ? dayNumber(from) : -Infinity, Math.min(...stays.map((x) => x.start)))
+  const last = Math.min(to < '9999' ? dayNumber(to) : Infinity, today)
+  let money = 0, nightsSold = 0
+  for (const x of stays) {
+    const nights = Math.max(0, Math.min(x.start + x.nights - 1, last) - Math.max(x.start, first) + 1)
+    money += x.rate * nights
+    nightsSold += nights
+  }
+  const rooms = new Set((shared.properties || []).map((p: any) => String(p.roomNumber || p.room_number || '').trim()).filter(Boolean)).size
+  const available = rooms * Math.max(0, last - (from > '1970' ? dayNumber(from) : first) + 1)
+  return {
+    adr: nightsSold > 0 ? toCents(money / nightsSold) : 0,
+    revPAR: available > 0 ? toCents(money / available) : 0,
+    nightsSold,
+  }
+}
+
+function summariseCharge(c: any): ChargeLineSummary {
+  return {
+    id: c.id,
+    description: c.description || '',
+    category: c.category || 'other',
+    quantity: Number(c.quantity || 1),
+    unitPrice: Number(c.unitPrice || c.unit_price || 0),
+    amount: Number(c.amount || 0),
+    paymentMethod: chargeMethod(c),
+    createdAt: c.createdAt || c.created_at || '',
+  }
+}
+
+/** One staff member's takings over any run of days (YYYY-MM-DD, inclusive). */
 export function calculateStaffWeekResultInternal(
   staffId: string,
   weekStart: string,
   weekEnd: string,
   shared: StaffRevenueSharedData
 ): StaffWeekResult {
-  const staffIdSet = new Set<string>([staffId])
-  const staffNameSet = new Set<string>()
-  
-  for (const s of shared.staffRows) {
-    const sid = s.id || ''
-    const uid = s.userId || s.user_id || ''
-    if (sid === staffId || uid === staffId) {
-      if (sid) staffIdSet.add(sid)
-      if (uid) staffIdSet.add(uid)
-      const email = (s.email || '').trim().toLowerCase()
-      const name  = (s.name || s.staffName || s.staff_name || '').trim().toLowerCase()
-      if (email) staffNameSet.add(email)
-      if (name)  staffNameSet.add(name)
-    }
+  return resultForOwner(indexRevenue(shared).identities.resolve(staffId) || staffId, weekStart, weekEnd, shared)
+}
+
+/** As above for a canonical id; '' gives the money that names nobody. */
+function resultForOwner(owner: string, from: string, to: string, shared: StaffRevenueSharedData): StaffWeekResult {
+  const index = indexRevenue(shared)
+  const mine = index.entries.filter((e) => e.owner === owner && e.day && e.day >= from && e.day <= to)
+  const roomMap = new Map((shared.properties || []).map((r: any) => [r.id, r]))
+  const guestMap = new Map((shared.guests || []).map((g: any) => [g.id, g]))
+
+  const rooms = new Map<string, RevenueEntry[]>()
+  const charges = new Map<string, any[]>()
+  for (const e of mine) {
+    if (e.kind === 'room') rooms.set(e.bookingId, [...(rooms.get(e.bookingId) || []), e])
+    if (e.kind === 'charge') charges.set(e.bookingId, [...(charges.get(e.bookingId) || []), e.source])
   }
 
-  // One person is written down under two ids: bookings and standalone sales
-  // record the auth user id, booking charges record the staff ROW id, because
-  // booking_charges.created_by points at staff.id. The staff row above is the
-  // only thing tying the two together — and deleting an employee is precisely
-  // the act of removing it. Their charges would then answer to an id nothing
-  // recognises and the money on them would leave every total, without even
-  // landing in "unassigned" (that counts charges with no staff on them at all,
-  // and these have one). Last month's takings cannot change because of
-  // something done to the staff list today.
-  //
-  // What survives the employee is the name stamped on the rows themselves. So:
-  // collect the names this identity signed its work with, then re-adopt the ids
-  // stamped alongside those names.
-  {
-    // An id belonging to somebody else's staff row is never adopted, whatever
-    // the names say.
-    const otherStaffIds = new Set<string>()
-    for (const s of shared.staffRows) {
-      const sid = s.id || ''
-      const uid = s.userId || s.user_id || ''
-      if ((sid && staffIdSet.has(sid)) || (uid && staffIdSet.has(uid))) continue
-      if (sid) otherStaffIds.add(sid)
-      if (uid) otherStaffIds.add(uid)
+  const matched: BookingSummary[] = []
+  for (const { row: b, worth, events, fallbackMethod } of index.bookings) {
+    const taken = rooms.get(b.id) || []
+    const createdBy = index.identities.resolve(b.createdBy || b.created_by, b.createdByName || b.created_by_name)
+    const checkInBy = index.identities.resolve(b.checkInBy || b.check_in_by, b.checkInByName || b.check_in_by_name)
+    const checkOutBy = index.identities.resolve(b.checkOutBy || b.check_out_by, b.checkOutByName || b.check_out_by_name)
+    if (taken.length === 0) {
+      // A stay given away free earns nothing but still belongs on one report:
+      // that of whoever last handled it.
+      const day = hotelDay(b.checkIn || b.check_in)
+      const free = worth === 0 && (b.status === 'checked-in' || b.status === 'checked-out')
+        && day >= from && day <= to && (checkOutBy || checkInBy || createdBy) === owner
+      if (!free) continue
     }
 
-    const noteName = (id: string, name: string) => {
-      const n = (name || '').trim().toLowerCase()
-      if (id && n && staffIdSet.has(id)) staffNameSet.add(n)
+    const notes: string = b.special_requests || b.specialRequests || ''
+    const room: any = roomMap.get(b.roomId || b.room_id)
+    const guest: any = guestMap.get(b.guestId || b.guest_id)
+    let guestName = guest?.name || 'Guest'
+    try { guestName = JSON.parse(notes.match(/<!-- GUEST_SNAPSHOT:(.*?) -->/)?.[1] || '{}').name || guestName } catch { /* keep */ }
+
+    const attributedByMethod: Record<string, number> = {}
+    for (const e of taken) {
+      for (const [m, v] of Object.entries(e.byMethod)) attributedByMethod[m] = toCents((attributedByMethod[m] || 0) + v)
     }
-    for (const b of (shared.bookings || [])) {
-      noteName(b.createdBy || b.created_by || '', b.createdByName || b.created_by_name || '')
-      noteName(b.checkInBy || b.check_in_by || '', b.checkInByName || b.check_in_by_name || '')
-      noteName(b.checkOutBy || b.check_out_by || '', b.checkOutByName || b.check_out_by_name || '')
-      for (const e of parsePaymentEvents(b.special_requests || b.specialRequests || '')) {
-        noteName(e.staffId || '', e.staffName || '')
-      }
-    }
-    for (const s of (shared.standaloneSales || [])) {
-      noteName((s as any).staffId || (s as any).staff_id || '', (s as any).staffName || (s as any).staff_name || '')
-    }
+    const isDeposit = b.status === 'confirmed'
+    const depositAmount = isDeposit
+      ? toCents(index.entries.filter((e) => e.kind === 'room' && e.bookingId === b.id).reduce((s, e) => s + e.amount, 0))
+      : 0
+    const reference = isDeposit ? parseGroupData(notes)?.groupReference : ''
+    const roomNumber = room?.roomNumber || room?.room_number || '—'
+    const additionalCharges = (charges.get(b.id) || []).map(summariseCharge)
+    const additionalChargesTotal = toCents(additionalCharges.reduce((s, c) => s + c.amount, 0))
+    const methods = aggregateMethodTotals(events)
+      .map((t) => ({ method: normalizePaymentMethod(t.method), amount: t.amount }))
+      .filter((t) => t.method)
+    const primary = methods.length > 0 ? methods.reduce((a, x) => (x.amount > a.amount ? x : a)).method : ''
 
-    for (const c of (shared.chargesRaw || [])) {
-      const id = c.createdBy || c.created_by || ''
-      if (!id || otherStaffIds.has(id)) continue
-      // The charge says outright whose auth account this was — take that.
-      const authId = (c.createdByUserId || c.created_by_user_id || '').trim()
-      if (authId && staffIdSet.has(authId)) { staffIdSet.add(id); continue }
-      if (authId) continue
-      // Older charges, written before that was recorded, have only the name.
-      const name = (c.createdByName || c.created_by_name || '').trim().toLowerCase()
-      if (name && staffNameSet.has(name)) staffIdSet.add(id)
-    }
-  }
-
-  const roomMap = new Map((shared.properties as any[]).map((r: any) => [r.id, r]))
-  const guestMap = new Map((shared.guests as any[]).map((g: any) => [g.id, g]))
-
-  const dedupPriority: Record<string, number> = {
-    'checked-out': 5, 'checked-in': 4, 'confirmed': 3, 'reserved': 2, 'cancelled': 1,
-  }
-  const normDateStr = (d: string) => (d || '').split('T')[0]
-  
-  // Deduplicate bookings
-  let allBookings: any[] = []
-  {
-    const seen = new Map<string, { idx: number; status: string }>()
-    for (const b of (shared.bookings as any[])) {
-      const roomId = b.roomId || b.room_id || ''
-      const ci = normDateStr(b.checkIn || b.check_in || '')
-      const co = normDateStr(b.checkOut || b.check_out || '')
-      const guest = guestMap.get(b.guestId || b.guest_id) as any
-      const guestKey = (guest?.email || guest?.name || '').trim().toLowerCase()
-      const key = `${roomId}|${ci}|${co}|${guestKey}`
-      const existing = seen.get(key)
-      if (existing) {
-        const existingPri = dedupPriority[existing.status] || 0
-        const currentPri = dedupPriority[b.status || ''] || 0
-        if (currentPri > existingPri) {
-          allBookings[existing.idx] = b
-          seen.set(key, { idx: existing.idx, status: b.status || '' })
-        }
-      } else {
-        seen.set(key, { idx: allBookings.length, status: b.status || '' })
-        allBookings.push(b)
-      }
-    }
-  }
-
-  // A cancelled booking earns nothing — deposits are refunded on cancel, per
-  // the policy applied to the room price below. Its charges have to follow the
-  // same rule or the booking earns nothing and something at the same time.
-  const cancelledBookingIds = new Set(
-    allBookings.filter((b: any) => (b.status || '') === 'cancelled').map((b: any) => b.id)
-  )
-  const chargeIsOnCancelledBooking = (c: any) =>
-    cancelledBookingIds.has(c.bookingId || c.booking_id || '')
-
-  const legacyGroupBatches = buildLegacyGroupBatches(allBookings)
-
-  /**
-   * How much of a legacy group member's stored PAYMENT_DATA.amountPaid really
-   * belongs to this one room. Returns null when the row is not part of a
-   * duplicated batch, in which case the stored figure is already per-room.
-   */
-  const proratedLegacyPayment = (bookingId: string, roomPrice: number): number | null => {
-    const batch = legacyGroupBatches.get(bookingId)
-    if (!batch || batch.subtotal <= 0) return null
-    return Math.round((roomPrice / batch.subtotal) * batch.amount * 100) / 100
-  }
-
-  const chargesByBookingId = new Map<string, any[]>()
-  for (const c of (shared.chargesRaw || [])) {
-    const key = c.bookingId || c.booking_id || ''
-    if (!key) continue
-    if (!chargesByBookingId.has(key)) chargesByBookingId.set(key, [])
-    chargesByBookingId.get(key)!.push(c)
-  }
-
-  // Week boundaries are anchored to the hotel's clock (Ghana, UTC+0), not the
-  // viewer's. Building them from local time made the same payment fall in
-  // different weeks depending on where the page was opened — a charge taken at
-  // 22:49 in Accra belongs to that day's takings whether the manager reads the
-  // report in Kumasi or abroad.
-  const from = new Date(weekStart + 'T00:00:00Z')
-  const to = new Date(weekEnd + 'T23:59:59.999Z')
-
-  const checkedInOrOutIds = new Set(
-    allBookings
-      .filter((b: any) => ['checked-in', 'checked-out'].includes(b.status || ''))
-      .map((b: any) => b.id)
-  )
-
-  const occupiedRoomDates = new Set(
-    allBookings
-      .filter((b: any) => ['checked-in', 'checked-out'].includes(b.status || ''))
-      .map((b: any) => `${b.roomId || b.room_id}|${b.checkIn || b.check_in}`)
-  )
-
-  const isThisStaff = (id: string, name: string): boolean => {
-    if (id && staffIdSet.has(id)) return true
-    if (!id && name && staffNameSet.has(name.trim().toLowerCase())) return true
-    return false
-  }
-
-
-  const matched: BookingSummary[] = allBookings
-    .filter((b: any) => {
-      const creator = b.createdBy || b.created_by || ''
-      const creatorName = b.createdByName || b.created_by_name || ''
-      const status = b.status || ''
-
-      // Cancelled bookings earn no revenue: deposits are refunded on cancel
-      // (per policy), so exclude them entirely — matches the analytics/dashboard
-      // view, which already ignores cancelled bookings.
-      if (status === 'cancelled') return false
-
-      const specialReq = b.special_requests || b.specialRequests || ''
-      const events = parsePaymentEvents(specialReq)
-
-      // 1. Check if a payment event THIS staff member recorded happened in this week.
-      //
-      // The staff check is essential: this rule short-circuits every ownership
-      // check below it, so matching on "any staff's event" put every deposit
-      // taken in the week onto every staff member's report.
-      // Events with no staff stamped on them (legacy rows) deliberately fall
-      // through to rules 2/3, which credit the creator / check-in staff.
-      const hasEventInWeek = events.some(e => {
-        const d = new Date(e.paidAt)
-        return d >= from && d <= to && isThisStaff(e.staffId, e.staffName)
-      })
-      if (hasEventInWeek) return true
-
-      // 2. Check check-in date only.
-      //
-      // Revenue is attributed to the week the guest checked in (hotel-night
-      // accounting). Previously we also matched when check-out fell in the
-      // week, which double-counted bookings spanning a week boundary in both
-      // the prior and current weeks.
-      if (['checked-in', 'checked-out'].includes(status)) {
-        const ciStr = b.checkIn || b.check_in || ''
-        const ci = ciStr ? new Date(ciStr) : null
-        if (ci && ci >= from && ci <= to) return true
-      }
-
-      // 3. Check deposits for confirmed bookings
-      if (status === 'confirmed') {
-        if (!isThisStaff(creator, creatorName)) return false
-        const createdAt = b.createdAt || b.created_at || ''
-        if (createdAt) {
-          const d = new Date(createdAt)
-          if (d >= from && d <= to) {
-            const hasPayData = specialReq.includes('PAYMENT_DATA') || specialReq.includes('PAYMENT_EVENTS')
-            if (hasPayData) return true
-          }
-        }
-      }
-
-      return false
+    matched.push({
+      id: b.id,
+      guestName,
+      roomNumber: reference ? `${roomNumber} · ${reference}` : roomNumber,
+      checkIn: b.checkIn || b.check_in,
+      checkOut: b.checkOut || b.check_out,
+      totalPrice: Number(b.totalPrice ?? b.total_price ?? 0) || 0,
+      discountAmount: Math.max(0, toCents((Number(b.totalPrice ?? b.total_price ?? 0) || 0) - worth)),
+      effectivePrice: worth,
+      staffAttributedRevenue: toCents(taken.reduce((s, e) => s + e.amount, 0)),
+      attributedByMethod,
+      isDeposit,
+      depositAmount,
+      status: b.status,
+      createdAt: b.createdAt || b.created_at || '',
+      createdBy,
+      checkInBy: isDeposit ? '' : checkInBy,
+      checkInByName: isDeposit ? '' : b.checkInByName || b.check_in_by_name || '',
+      checkOutBy: isDeposit ? '' : checkOutBy,
+      checkOutByName: isDeposit ? '' : b.checkOutByName || b.check_out_by_name || '',
+      paymentMethod: primary || fallbackMethod,
+      paymentSplits: methods.length > 1 ? methods : parsePaymentSplits(b),
+      additionalCharges,
+      additionalChargesTotal,
+      grandTotal: toCents((isDeposit ? depositAmount : worth) + additionalChargesTotal),
     })
-    .map((b: any) => {
-      const room = roomMap.get(b.roomId) as any
-      const guest = guestMap.get(b.guestId) as any
-      const specialReq = b.special_requests || b.specialRequests || ''
-      const snapshotMatch = (specialReq as string).match(/<!-- GUEST_SNAPSHOT:(.*?) -->/)
-      let guestName = guest?.name || 'Guest'
-      if (snapshotMatch?.[1]) {
-        try { guestName = JSON.parse(snapshotMatch[1]).name || guestName } catch { /* ignore */ }
-      }
-      const rawMethod = b.paymentMethod || b.payment_method || b.payment?.method || ''
-      const paymentSplits = parsePaymentSplits(b)
-      const primaryMethod = paymentSplits
-        ? paymentSplits.reduce((a, s) => s.amount > a.amount ? s : a, paymentSplits[0]).method
-        : rawMethod
-
-      const rawCharges = (chargesByBookingId.get(b.id) || [])
-        .filter((c: any) => isThisStaff(c.createdBy || c.created_by, ''))
-
-      const additionalCharges: ChargeLineSummary[] = rawCharges.map((c: any) => ({
-        id: c.id,
-        description: c.description || '',
-        category: c.category || 'other',
-        quantity: Number(c.quantity || 1),
-        unitPrice: Number(c.unitPrice || c.unit_price || 0),
-        amount: Number(c.amount || 0),
-        paymentMethod: normalizePaymentMethod(c.paymentMethod || c.payment_method || decodeChargePaymentMethod(c.notes)),
-        createdAt: c.createdAt || c.created_at || '',
-      }))
-      const additionalChargesTotal = additionalCharges.reduce((s, c) => s + c.amount, 0)
-
-      const rawPrice = Number(b.totalPrice || 0)
-      const discountAmt = Number(b.discountAmount || b.discount_amount || 0)
-      const storedFinal = b.finalAmount ?? b.final_amount
-      const effectivePrice = (discountAmt > 0 && storedFinal != null && storedFinal !== '')
-        ? Math.max(0, Number(storedFinal))
-        : discountAmt > 0
-          ? Math.max(0, rawPrice - discountAmt)
-          : rawPrice
-
-      const creatorIdRaw    = b.createdBy      || b.created_by      || ''
-      const creatorNameRaw  = b.createdByName  || b.created_by_name || ''
-      const checkInByIdRaw  = b.checkInBy      || b.check_in_by     || ''
-      const checkInNameRaw  = b.checkInByName  || b.check_in_by_name  || ''
-      const checkOutByIdRaw = b.checkOutBy     || b.check_out_by    || ''
-      const checkOutNameRaw = b.checkOutByName || b.check_out_by_name || ''
-      const creatorId   = isThisStaff(creatorIdRaw,    creatorNameRaw)  ? staffId : creatorIdRaw
-      const checkInById = isThisStaff(checkInByIdRaw,  checkInNameRaw)  ? staffId : checkInByIdRaw
-      const checkOutById= isThisStaff(checkOutByIdRaw, checkOutNameRaw) ? staffId : checkOutByIdRaw
-
-      const isConfirmed = b.status === 'confirmed'
-      let depositAmount = 0
-      let staffDepositAmount = 0
-      let depositMethod = rawMethod
-      let depositSplits: Array<{ method: string; amount: number }> | undefined
-      if (isConfirmed) {
-        const isGroupMember = specialReq.includes('GROUP_DATA')
-        const groupData = isGroupMember ? parseGroupData(specialReq) : null
-        const events = parsePaymentEvents(specialReq)
-        if (events.length > 0) {
-          // A group's deposit is stored as a per-room share on each member
-          // booking, so this row must count ONLY its own share. Summing the
-          // whole group here (as this once did) counted the deposit again for
-          // every room in the group.
-          const bookingEvents = events.filter((e) => e.stage === 'booking')
-          depositAmount = bookingEvents.reduce((s, e) => s + e.amount, 0)
-          staffDepositAmount = bookingEvents
-            .filter((e) => isThisStaff(e.staffId, e.staffName))
-            .reduce((s, e) => s + e.amount, 0)
-          // An event saved with no staff on it belongs to whoever created the
-          // booking — without this the money would belong to nobody and drop
-          // out of the company-wide total, which sums these per-staff figures.
-          if (creatorId === staffId) {
-            staffDepositAmount += bookingEvents
-              .filter((e) => !e.staffId && !e.staffName)
-              .reduce((s, e) => s + e.amount, 0)
-          }
-          const bookingEvent = bookingEvents[0]
-          if (bookingEvent) {
-            depositMethod = bookingEvent.method
-            // Multi-method deposit → surface each method with its amount
-            const totals = aggregateMethodTotals([bookingEvent])
-              .map((t) => ({ method: normalizePaymentMethod(t.method), amount: t.amount }))
-              .filter((t) => t.method)
-            if (totals.length > 1) depositSplits = totals
-          }
-        }
-
-        if (depositAmount === 0) {
-          const pdMatch = (specialReq as string).match(/<!-- PAYMENT_DATA:(.*?) -->/)
-          if (pdMatch?.[1]) {
-            try {
-              const pd = JSON.parse(pdMatch[1])
-              if (pd.paymentMethod) depositMethod = pd.paymentMethod
-              if (pd.paymentStatus === 'full') {
-                // Paid in full = this room's own price, whatever the rest of
-                // the group paid.
-                depositAmount = rawPrice
-              } else if (pd.amountPaid > 0) {
-                // A batch-wide figure stamped on every room booked in one
-                // sitting is prorated back down; anything else is already
-                // this room's own number.
-                depositAmount = proratedLegacyPayment(b.id, rawPrice) ?? Number(pd.amountPaid)
-              }
-            } catch { /* ignore */ }
-          }
-          // Legacy rows carry no per-payment staff stamp — the booking's
-          // creator is the one who collected the deposit.
-          if (creatorId === staffId) staffDepositAmount = depositAmount
-        }
-
-        let displayRoomNumber = room?.roomNumber || '—'
-        if (groupData?.groupReference) {
-          // Keep the room visible alongside the group reference; every member
-          // row rendering as just "Group GRP-…" made the duplicate deposits
-          // impossible to tell apart.
-          displayRoomNumber = `${displayRoomNumber} · ${groupData.groupReference}`
-        }
-
-        // A deposit can never be worth more than the booking it sits on — a
-        // discount recorded against the booking caps it, same as for a stay.
-        depositAmount = Math.min(depositAmount, effectivePrice)
-        staffDepositAmount = Math.min(staffDepositAmount, effectivePrice)
-
-        const depositPrimaryMethod = normalizePaymentMethod(depositMethod)
-        const splitsForMethods = depositSplits || paymentSplits
-        const splitsTotal = (splitsForMethods || []).reduce((s, p) => s + Number(p.amount || 0), 0)
-        const attributedByMethod: Record<string, number> = {}
-        if (splitsForMethods && splitsTotal > 0) {
-          // Share this staff's slice of the deposit across the methods it came in on.
-          for (const p of splitsForMethods) {
-            const method = normalizePaymentMethod(p.method)
-            if (!method) continue
-            const part = Math.round((Number(p.amount) / splitsTotal) * staffDepositAmount * 100) / 100
-            if (part > 0) attributedByMethod[method] = (attributedByMethod[method] || 0) + part
-          }
-        } else if (depositPrimaryMethod && staffDepositAmount > 0) {
-          attributedByMethod[depositPrimaryMethod] = staffDepositAmount
-        }
-
-        return {
-          id: b.id, guestName, roomNumber: displayRoomNumber,
-          checkIn: b.checkIn, checkOut: b.checkOut, totalPrice: rawPrice,
-          discountAmount: discountAmt, effectivePrice,
-          staffAttributedRevenue: staffDepositAmount, isDeposit: true, depositAmount,
-          status: b.status, createdAt: b.createdAt || b.created_at || '',
-          createdBy: creatorId, checkInBy: '', checkInByName: '', checkOutBy: '', checkOutByName: '',
-          paymentMethod: depositPrimaryMethod,
-          paymentSplits: splitsForMethods,
-          attributedByMethod,
-          // Charges belong on this row even before the guest checks in. Zeroing
-          // them here dropped them from revenue altogether: the orphan-charge
-          // sweep below skips any booking that matched, so a drink sold to a
-          // guest with a reservation was counted by nobody.
-          additionalCharges, additionalChargesTotal,
-          grandTotal: depositAmount + additionalChargesTotal,
-        }
-      }
-
-      const rawPaymentEvents = parsePaymentEvents(specialReq)
-      const paymentEvents = rawPaymentEvents.map((e) => ({
-        ...e,
-        staffId: staffIdSet.has(e.staffId) ? staffId : e.staffId,
-      }))
-
-      let legacyAmountPaid: number | undefined
-      let legacyPaymentStatus: 'full' | 'part' | 'pending' | undefined
-      if (paymentEvents.length === 0) {
-        const pdMatch = (specialReq as string).match(/<!-- PAYMENT_DATA:(.*?) -->/)
-        if (pdMatch?.[1]) {
-          try {
-            const pd = JSON.parse(pdMatch[1])
-            legacyPaymentStatus = (pd.paymentStatus || 'pending') as 'full' | 'part' | 'pending'
-            // A batch-wide figure stamped on every room booked in one sitting
-            // is prorated back down to this room; anything else is already
-            // this room's own number.
-            legacyAmountPaid = proratedLegacyPayment(b.id, effectivePrice) ?? (Number(pd.amountPaid) || 0)
-          } catch { /* ignore */ }
-        }
-        if (!legacyAmountPaid) legacyAmountPaid = Number(b.amountPaid ?? b.amount_paid ?? 0) || 0
-        if (!legacyPaymentStatus) legacyPaymentStatus = (b.paymentStatus || b.payment_status || 'pending') as 'full' | 'part' | 'pending'
-      }
-
-      // Old rows that record no payment at all, on a stay that has FINISHED:
-      // the guest left, so they paid. A stay still in progress gets no such
-      // benefit of the doubt — that is money nobody has collected yet.
-      if (paymentEvents.length === 0 && legacyPaymentStatus === 'pending' && !legacyAmountPaid && !checkInById && !checkOutById && b.status === 'checked-out') {
-        legacyPaymentStatus = 'full'
-      }
-
-      const staffAttributedRevenue = computeStaffAttributedRevenue(
-        paymentEvents, staffId, effectivePrice, creatorId,
-        checkOutById, checkInById, legacyAmountPaid, legacyPaymentStatus,
-        { from, to }, b.status
-      )
-
-      // Payment methods across ALL stages (booking deposit + check-in balance
-      // + check-out). When the guest paid different stages with different
-      // methods, surface each method with its collected amount so the revenue
-      // tables and per-method totals reflect what was actually taken.
-      const methodTotals = aggregateMethodTotals(rawPaymentEvents)
-        .map((t) => ({ method: normalizePaymentMethod(t.method), amount: t.amount }))
-        .filter((t) => t.method)
-      const eventPrimaryMethod = methodTotals.length > 0
-        ? methodTotals.reduce((a, s) => (s.amount > a.amount ? s : a)).method
-        : ''
-      const eventSplits = methodTotals.length > 1 ? methodTotals : undefined
-
-      const attributedByMethod = computeStaffAttributedByMethod(
-        paymentEvents, staffId, effectivePrice, creatorId,
-        eventPrimaryMethod || normalizePaymentMethod(primaryMethod),
-        checkOutById, checkInById, legacyAmountPaid, legacyPaymentStatus, b.status
-      )
-
-      return {
-        id: b.id, guestName, roomNumber: room?.roomNumber || '—',
-        checkIn: b.checkIn, checkOut: b.checkOut, totalPrice: rawPrice,
-        discountAmount: discountAmt, effectivePrice, staffAttributedRevenue,
-        attributedByMethod,
-        isDeposit: false, depositAmount: 0, status: b.status,
-        createdAt: b.createdAt || b.created_at || '', createdBy: creatorId,
-        checkInBy: checkInById, checkInByName: b.checkInByName || b.check_in_by_name || '',
-        checkOutBy: checkOutById, checkOutByName: b.checkOutByName || b.check_out_by_name || '',
-        paymentMethod: eventPrimaryMethod || normalizePaymentMethod(primaryMethod),
-        paymentSplits: eventSplits || paymentSplits,
-        additionalCharges, additionalChargesTotal,
-        grandTotal: effectivePrice + additionalChargesTotal,
-      }
-    })
-    // A deposit row only belongs on this staff member's report when they
-    // actually collected part of it. Keeping every deposit row regardless of
-    // attribution is what put other people's bookings on this report.
-    .filter((b) => b.staffAttributedRevenue > 0 || (!b.isDeposit && b.effectivePrice === 0))
-
-  const matchedIds = new Set(matched.map((b) => b.id))
-  const orphanCharges: ChargeLineSummary[] = []
-  for (const [bookingId, charges] of chargesByBookingId.entries()) {
-    if (matchedIds.has(bookingId)) continue
-    if (cancelledBookingIds.has(bookingId)) continue
-    for (const c of charges) {
-      if (!isThisStaff(c.createdBy || c.created_by, '')) continue
-      const createdAt = c.createdAt || c.created_at || ''
-      if (!createdAt) continue
-      const d = new Date(createdAt)
-      if (d >= from && d <= to) {
-        orphanCharges.push({
-          id: c.id, description: c.description || '', category: c.category || 'other',
-          quantity: Number(c.quantity || 1), unitPrice: Number(c.unitPrice || c.unit_price || 0),
-          amount: Number(c.amount || 0),
-          paymentMethod: normalizePaymentMethod(c.paymentMethod || c.payment_method || decodeChargePaymentMethod(c.notes)),
-          createdAt,
-        })
-      }
-    }
   }
-  const orphanChargesTotal = orphanCharges.reduce((s, c) => s + c.amount, 0)
 
-  const standaloneSales = (shared.standaloneSales || []).filter(s => {
-    const sid = s.staffId || (s as any).staffId || (s as any).staff_id || ''
-    const sd = s.saleDate || (s as any).sale_date || ''
-    return staffIdSet.has(sid) && sd >= weekStart && sd <= weekEnd
-  })
-  const standaloneSalesRevenue = standaloneSales.reduce((s, sale) => s + sale.amount, 0)
+  // Extras this person added in the period to stays they took no room money on.
+  const shown = new Set(matched.map((b) => b.id))
+  const orphanCharges = [...charges.entries()].filter(([id]) => !shown.has(id)).flatMap(([, list]) => list.map(summariseCharge))
+  const standaloneSales = mine.filter((e) => e.kind === 'sale').map((e) => e.source as StandaloneSale)
 
-  const totalRevenue = matched.reduce((s, b) => s + b.staffAttributedRevenue, 0)
-  const additionalRevenue = matched.reduce((s, b) => s + b.additionalChargesTotal, 0) + orphanChargesTotal
-  const grandRevenue = totalRevenue + additionalRevenue + standaloneSalesRevenue
-
+  const sumOf = (kind: RevenueEntry['kind']) => toCents(mine.reduce((s, e) => (e.kind === kind ? s + e.amount : s), 0))
+  const totalRevenue = sumOf('room')
+  const additionalRevenue = sumOf('charge')
+  const standaloneSalesRevenue = sumOf('sale')
   const chargesByCategory: Record<string, number> = {}
-  for (const b of matched) {
-    for (const c of b.additionalCharges) {
-      chargesByCategory[c.category] = (chargesByCategory[c.category] || 0) + c.amount
-    }
-  }
-  for (const c of orphanCharges) {
-    chargesByCategory[c.category] = (chargesByCategory[c.category] || 0) + c.amount
+  for (const e of mine) {
+    if (e.kind === 'charge') chargesByCategory[e.category] = toCents((chargesByCategory[e.category] || 0) + e.amount)
   }
 
   return {
     bookings: matched, totalRevenue, additionalRevenue, standaloneSalesRevenue,
-    grandRevenue, bookingCount: matched.length, standaloneSales, chargesByCategory,
-    orphanCharges, orphanChargesTotal,
+    grandRevenue: toCents(totalRevenue + additionalRevenue + standaloneSalesRevenue),
+    bookingCount: matched.length, standaloneSales, chargesByCategory,
+    orphanCharges, orphanChargesTotal: toCents(orphanCharges.reduce((s, c) => s + c.amount, 0)),
   }
 }
 
@@ -713,7 +629,7 @@ export interface CompanyPeriodRevenue {
   additionalRevenue: number
   standaloneSalesRevenue: number
   /**
-   * Charges and sales that record no staff at all.
+   * Money that records no staff at all.
    *
    * Per-staff figures cannot show this money — there is nobody to show it
    * against — but it is money the hotel took, so the company total must carry
@@ -736,7 +652,13 @@ export interface CompanyPeriodRevenue {
  * a booking. They are collapsed to a single id so summing per staff cannot
  * count the same money twice under two spellings of the same person.
  */
-function collectStaffIdentities(shared: StaffRevenueSharedData): Array<{ id: string; name: string }> {
+interface StaffIdentities {
+  people: Array<{ id: string; name: string }>
+  /** The one id a person goes by, whichever of their ids or names a row carries; '' when it names nobody. */
+  resolve: (id?: string | null, name?: string | null) => string
+}
+
+function collectStaffIdentities(shared: StaffRevenueSharedData): StaffIdentities {
   const canonicalOf = new Map<string, string>()
   const nameOf = new Map<string, string>()
 
@@ -765,6 +687,7 @@ function collectStaffIdentities(shared: StaffRevenueSharedData): Array<{ id: str
     nameOf.set(canonical, name)
   }
 
+  const sharedNames = new Set<string>()
   for (const s of (shared.staffRows || [])) {
     const rowId = s.id || ''
     const userId = s.userId || s.user_id || ''
@@ -774,7 +697,13 @@ function collectStaffIdentities(shared: StaffRevenueSharedData): Array<{ id: str
     if (userId) canonicalOf.set(userId, canonical)
     const name = (s.name || s.staffName || s.staff_name || '').trim()
     const email = (s.email || '').trim()
-    if (name) canonicalOf.set(name.toLowerCase(), canonical)
+    const nameKey = name.toLowerCase()
+    if (name) {
+      // Two employees with one name: the name alone can no longer say which.
+      const taken = canonicalOf.get(nameKey)
+      if (taken && taken !== canonical) sharedNames.add(nameKey)
+      canonicalOf.set(nameKey, canonical)
+    }
     if (email) canonicalOf.set(email.toLowerCase(), canonical)
     rememberName(canonical, name, true)
     rememberName(canonical, email)
@@ -783,10 +712,14 @@ function collectStaffIdentities(shared: StaffRevenueSharedData): Array<{ id: str
   const add = (rawId: string, rawName: string) => {
     const id = (rawId || '').trim()
     const name = (rawName || '').trim()
-    const canonical = canonicalOf.get(id) || canonicalOf.get(name.toLowerCase()) || id || name
+    const key = name.toLowerCase()
+    const nameIdentifies = !!name && !(id && (PLACEHOLDER_NAMES.has(key) || sharedNames.has(key)))
+    if (!id && PLACEHOLDER_NAMES.has(key) && !canonicalOf.has(key)) return
+    const canonical = canonicalOf.get(id) || (nameIdentifies && canonicalOf.get(key)) || id || name
     if (!canonical) return
     if (id) canonicalOf.set(id, canonical)
-    if (name) canonicalOf.set(name.toLowerCase(), canonical)
+    // A colleague may already go by this name; the first to hold it keeps it.
+    if (nameIdentifies && !canonicalOf.has(key)) canonicalOf.set(key, canonical)
     rememberName(canonical, name)
   }
 
@@ -824,14 +757,16 @@ function collectStaffIdentities(shared: StaffRevenueSharedData): Array<{ id: str
     add((sale as any).staffId || (sale as any).staff_id || '', (sale as any).staffName || (sale as any).staff_name || '')
   }
 
-  const seen = new Set<string>()
-  const out: Array<{ id: string; name: string }> = []
-  for (const canonical of new Set(canonicalOf.values())) {
-    if (seen.has(canonical)) continue
-    seen.add(canonical)
-    out.push({ id: canonical, name: nameOf.get(canonical) || canonical })
+  const people = [...new Set(canonicalOf.values())]
+    .map((canonical) => ({ id: canonical, name: nameOf.get(canonical) || canonical }))
+  const resolve = (rawId?: string | null, rawName?: string | null): string => {
+    const id = (rawId || '').trim()
+    if (id) return canonicalOf.get(id) || id
+    const name = (rawName || '').trim()
+    const key = name.toLowerCase()
+    return name ? canonicalOf.get(key) || (PLACEHOLDER_NAMES.has(key) ? '' : name) : ''
   }
-  return out
+  return { people, resolve }
 }
 
 /**
@@ -855,14 +790,13 @@ export function calculateCompanyPeriodRevenue(
   const round = (n: number) => Math.round(n * 100) / 100
   const merged = new Map<string, CompanyBookingRow>()
 
-  for (const staff of collectStaffIdentities(shared)) {
-    const r = calculateStaffWeekResultInternal(staff.id, from, to, shared)
+  for (const staff of indexRevenue(shared).identities.people) {
+    const r = resultForOwner(staff.id, from, to, shared)
     if (r.grandRevenue === 0 && r.bookingCount === 0) continue
     totals.roomRevenue += r.totalRevenue
     totals.additionalRevenue += r.additionalRevenue
     totals.standaloneSalesRevenue += r.standaloneSalesRevenue
     totals.grandRevenue += r.grandRevenue
-    totals.bookingCount += r.bookingCount
     totals.byStaff.push({ staffId: staff.id, staffName: staff.name, grandRevenue: round(r.grandRevenue) })
 
     // A booking two people collected money on appears once, holding both shares.
@@ -881,28 +815,10 @@ export function calculateCompanyPeriodRevenue(
     }
   }
   totals.bookings = [...merged.values()].sort((a, b) => b.amount - a.amount)
+  totals.bookingCount = merged.size
 
-  // Money with no staff on it. Anything carrying a staff id has already been
-  // counted above — collectStaffIdentities picks creators up from the charges
-  // and sales themselves — so only the blank ones are still missing.
-  const inPeriod = (raw: string) => {
-    const day = (raw || '').slice(0, 10)
-    return !!day && day >= from && day <= to
-  }
-  const cancelledIds = new Set(
-    (shared.bookings || []).filter((b: any) => (b.status || '') === 'cancelled').map((b: any) => b.id)
-  )
-  for (const c of (shared.chargesRaw || [])) {
-    if (c.createdBy || c.created_by) continue
-    if (!inPeriod(c.createdAt || c.created_at)) continue
-    if (cancelledIds.has(c.bookingId || c.booking_id || '')) continue
-    totals.unassignedRevenue += Number(c.amount) || 0
-  }
-  for (const sale of (shared.standaloneSales || [])) {
-    if ((sale as any).staffId || (sale as any).staff_id) continue
-    if (!inPeriod((sale as any).saleDate || (sale as any).sale_date || '')) continue
-    totals.unassignedRevenue += Number((sale as any).amount) || 0
-  }
+  // Money that names nobody: shown on its own, never dropped from the total.
+  totals.unassignedRevenue = resultForOwner('', from, to, shared).grandRevenue
   totals.grandRevenue += totals.unassignedRevenue
 
   totals.roomRevenue = round(totals.roomRevenue)
@@ -923,26 +839,27 @@ export async function fetchBookingsForStaffWeek(
   weekStart: string,
   weekEnd: string
 ): Promise<StaffWeekResult> {
-  try {
-    const [bookings, properties, guests, chargesRaw, staffRows, standaloneSales] = await Promise.all([
-      db.bookings.listAll(),
-      db.properties.listAll(),
-      db.guests.listAll(),
-      db.bookingCharges.listAll().catch(() => []),
-      db.staff.listAll().catch(() => []),
-      standaloneSalesService.getAllSales().catch(() => []),
-    ])
-    const shared: StaffRevenueSharedData = { bookings, properties, guests, chargesRaw, staffRows, standaloneSales }
-    return calculateStaffWeekResultInternal(staffId, weekStart, weekEnd, shared)
-  } catch (e) {
-    console.warn('[fetchBookingsForStaffWeek] error:', e)
-    return {
-      bookings: [], totalRevenue: 0, additionalRevenue: 0, standaloneSalesRevenue: 0,
-      grandRevenue: 0, bookingCount: 0, standaloneSales: [], chargesByCategory: {},
-      orphanCharges: [], orphanChargesTotal: 0,
-    }
-  }
+  return calculateStaffWeekResultInternal(staffId, weekStart, weekEnd, await loadRevenueData())
 }
+
+/**
+ * Everything the revenue figures are worked out from.
+ *
+ * A read that fails must fail the report: treating it as "no charges" shows a
+ * smaller total that looks just as real, and the weekly report would save it.
+ */
+export async function loadRevenueData(): Promise<StaffRevenueSharedData> {
+  const [bookings, properties, guests, chargesRaw, staffRows, standaloneSales] = await Promise.all([
+    db.bookings.listAll({ strict: true }),
+    db.properties.listAll({ strict: true }),
+    db.guests.listAll({ strict: true }),
+    db.bookingCharges.listAll({ strict: true }),
+    db.staff.listAll({ strict: true }),
+    db.standaloneSales.listAll({ strict: true }),
+  ])
+  return { bookings, properties, guests, chargesRaw, staffRows, standaloneSales }
+}
+
 // ─── Report CRUD ──────────────────────────────────────────────────────────────
 
 /**
@@ -956,13 +873,8 @@ export async function getOrCreateWeekReport(
   week: WeekBounds
 ): Promise<WeeklyRevenueReport> {
   // Fetch all and filter client-side — wrapper's where-filter is unreliable for custom tables
-  let allRows: WeeklyRevenueReport[] = []
-  try {
-    const rows = await db.hr_weekly_revenue.listAll()
-    allRows = (rows || []) as WeeklyRevenueReport[]
-  } catch (e) {
-    console.warn('[getOrCreateWeekReport] list failed (table may not exist yet):', e)
-  }
+  // A failed read stops here: taking it for "no report yet" would save a second one.
+  const allRows = (await db.hr_weekly_revenue.listAll({ strict: true })) as WeeklyRevenueReport[]
 
   // Build a set of all IDs that identify this staff member (auth UUID + staff table row ID)
   // so we match existing reports regardless of which ID variant was used when saving.
@@ -1081,193 +993,56 @@ export interface HRWeekData {
 /** Get all staff reports for a specific week (admin view). */
 export async function getAllStaffReportsForWeek(weekStart: string): Promise<HRWeekData> {
   const weekEnd = format(addDays(parseISO(weekStart), 6), 'yyyy-MM-dd')
-  try {
-    // Hotel time, as above — the same week wherever the page is opened.
-    const from = new Date(weekStart + 'T00:00:00Z')
-    const to = new Date(weekEnd + 'T23:59:59.999Z')
+  const [rows, shared] = await Promise.all([db.hr_weekly_revenue.listAll({ strict: true }), loadRevenueData()])
+  const { people, resolve } = indexRevenue(shared).identities
 
-    const [rows, bookings, properties, guests, chargesRaw, allStaff, standaloneSales] = await Promise.all([
-      db.hr_weekly_revenue.listAll(),
-      db.bookings.listAll(), // Increased limit for data parity
-      db.properties.listAll(),
-      db.guests.list({ limit: 2000 }),
-      db.bookingCharges.listAll().catch(() => []),
-      db.staff.listAll().catch(() => []),
-      standaloneSalesService.getAllSales().catch(() => []),
-    ])
-
-    const shared: StaffRevenueSharedData = {
-      bookings, properties, guests, chargesRaw, staffRows: allStaff, standaloneSales
-    }
-
-    // Map IDs to canonical staff IDs
-    const anyIdToCanonical = new Map<string, string>()
-    const anyNameToCanonical = new Map<string, string>()
-    const canonicalToName = new Map<string, string>()
-
-    for (const s of (allStaff || [])) {
-      const canonical = s.id || ''
-      if (!canonical) continue
-      const rowId = s.id
-      const authId = s.userId || s.user_id
-      const semail = s.email || ''
-      const sname = s.name || s.staffName || s.staff_name || ''
-
-      if (rowId) anyIdToCanonical.set(rowId, canonical)
-      if (authId) anyIdToCanonical.set(authId, canonical)
-      if (semail) anyNameToCanonical.set(semail.trim().toLowerCase(), canonical)
-      if (sname)  anyNameToCanonical.set(sname.trim().toLowerCase(),  canonical)
-      if (sname)  canonicalToName.set(canonical, sname)
-    }
-
-    // A charge can name a staff member who has no row any more — the employee
-    // was deleted. The id still holds the money, so keep a name to print
-    // against it. Never overrides a live staff row's own name.
-    for (const c of (chargesRaw || []) as any[]) {
-      const rawId = c.createdBy || c.created_by || ''
-      const chargeName = (c.createdByName || c.created_by_name || '').trim()
-      if (!rawId || !chargeName) continue
-      const canonical = anyIdToCanonical.get(rawId) || rawId
-      if (!anyIdToCanonical.has(rawId)) anyIdToCanonical.set(rawId, canonical)
-      if (!canonicalToName.has(canonical)) canonicalToName.set(canonical, chargeName)
-      const nameKey = chargeName.toLowerCase()
-      if (!anyNameToCanonical.has(nameKey)) anyNameToCanonical.set(nameKey, canonical)
-    }
-
-    // Saved reports for this week
-    const rawSavedReports: WeeklyRevenueReport[] = ((rows || []) as WeeklyRevenueReport[]).filter((r) => {
-      const ws = (r as any).weekStart || (r as any).week_start || ''
-      return ws === weekStart && r.status !== 'init'
-    })
-
-    const statusPriority: Record<string, number> = { reviewed: 3, submitted: 2, draft: 1 }
-    const savedByCanonical = new Map<string, WeeklyRevenueReport>()
-    for (const r of rawSavedReports) {
-      const raw = (r as any).staffId || (r as any).staff_id || ''
-      const canonical = anyIdToCanonical.get(raw) || raw
-      const existing = savedByCanonical.get(canonical)
-      if (!existing || (statusPriority[r.status] || 0) > (statusPriority[existing.status] || 0)) {
-        savedByCanonical.set(canonical, r)
-      }
-    }
-    const savedStaffIds = new Set(savedByCanonical.keys())
-
-    // Find unsaved staff with activity
-    const unsavedStaff = new Map<string, string>() // canonical staffId → staffName
-    for (const b of (bookings || []) as any[]) {
-      const status = b.status || ''
-      const specialReq = b.special_requests || b.specialRequests || ''
-      const events = parsePaymentEvents(specialReq)
-      let inWeek = false
-
-      // 1. Payment events in week
-      if (events.some(e => {
-        const d = new Date(e.paidAt)
-        return d >= from && d <= to
-      })) {
-        inWeek = true
-      } 
-      // 2. Check-in in week (revenue attribution by hotel-night).
-      // Mirrors the same rule used in calculateStaffWeekResultInternal — see
-      // that function for the rationale (avoid double-counting boundary stays).
-      else if (['checked-in', 'checked-out'].includes(status)) {
-        const ciStr = b.checkIn || b.check_in || ''
-        const ci = ciStr ? new Date(ciStr) : null
-        inWeek = !!(ci && ci >= from && ci <= to)
-      }
-      // 3. Deposits for confirmed bookings
-      else if (status === 'confirmed') {
-        const createdAt = b.createdAt || b.created_at || ''
-        if (createdAt) {
-          const d = new Date(createdAt)
-          if (d >= from && d <= to && (specialReq.includes('PAYMENT_DATA') || specialReq.includes('PAYMENT_EVENTS'))) {
-            inWeek = true
-          }
-        }
-      }
-
-      if (!inWeek) continue
-
-      const staffFields = [
-        { id: b.createdBy || b.created_by || '', name: b.createdByName || b.created_by_name || '' },
-        { id: b.checkInBy || b.check_in_by || '', name: b.checkInByName || b.check_in_by_name || '' },
-        { id: b.checkOutBy || b.check_out_by || '', name: b.checkOutByName || b.check_out_by_name || '' },
-      ]
-      for (const { id, name } of staffFields) {
-        let canonical: string | undefined
-        if (id) {
-          canonical = anyIdToCanonical.get(id) || id
-        } else if (name) {
-          canonical = anyNameToCanonical.get(name.trim().toLowerCase())
-        }
-        if (!canonical) continue
-        if (!savedStaffIds.has(canonical) && !unsavedStaff.has(canonical)) {
-          unsavedStaff.set(canonical, name || id)
-        }
-      }
-    }
-
-    const now = new Date().toISOString()
-    const allFinalReports: WeeklyRevenueReport[] = []
-    const results: Record<string, StaffWeekResult> = {}
-
-    // Process SAVED reports
-    for (const r of savedByCanonical.values()) {
-      const live = calculateStaffWeekResultInternal(r.staffId, weekStart, weekEnd, shared)
-      results[r.id] = live
-      if (r.status === 'draft') {
-        allFinalReports.push({
-          ...r,
-          totalRevenue: live.grandRevenue,
-          bookingCount: live.bookingCount,
-        })
-      } else {
-        allFinalReports.push(r)
-      }
-    }
-
-    // Process SYNTHETIC reports
-    for (const [staffId, staffName] of unsavedStaff) {
-      const live = calculateStaffWeekResultInternal(staffId, weekStart, weekEnd, shared)
-      const resolvedName = canonicalToName.get(staffId)
-        || (staffName !== staffId ? staffName : '')
-        || `Staff (${staffId.slice(0, 8)}…)`
-      const id = `synthetic_${staffId}_${weekStart}`
-      results[id] = live
-      allFinalReports.push({
-        id,
-        staffId,
-        staffName: resolvedName,
-        weekStart,
-        weekEnd,
-        totalRevenue: live.grandRevenue,
-        bookingCount: live.bookingCount,
-        bookingIds: '[]',
-        status: 'draft',
-        notes: '',
-        adminNotes: '',
-        reviewedBy: '',
-        reviewedAt: '',
-        submittedAt: '',
-        createdAt: now,
-        updatedAt: now,
-      })
-    }
-
-    return {
-      reports: allFinalReports.sort((a, b) => b.totalRevenue - a.totalRevenue),
-      results
-    }
-  } catch (e) {
-    console.warn('[getAllStaffReportsForWeek] failed:', e)
-    return { reports: [], results: {} }
+  // One saved report per person, the furthest along if there are several.
+  const statusPriority: Record<string, number> = { reviewed: 3, submitted: 2, draft: 1 }
+  const saved = new Map<string, WeeklyRevenueReport>()
+  for (const r of (rows || []) as WeeklyRevenueReport[]) {
+    if (((r as any).weekStart || (r as any).week_start || '') !== weekStart || r.status === 'init') continue
+    const id = resolve((r as any).staffId || (r as any).staff_id)
+    const existing = saved.get(id)
+    if (!existing || (statusPriority[r.status] || 0) > (statusPriority[existing.status] || 0)) saved.set(id, r)
   }
+
+  const now = new Date().toISOString()
+  const reports: WeeklyRevenueReport[] = []
+  const results: Record<string, StaffWeekResult> = {}
+  const addLive = (staffId: string, staffName: string, live: StaffWeekResult) => {
+    const id = `synthetic_${staffId || 'unassigned'}_${weekStart}`
+    results[id] = live
+    reports.push({
+      id, staffId, staffName, weekStart, weekEnd,
+      totalRevenue: live.grandRevenue, bookingCount: live.bookingCount, bookingIds: '[]',
+      status: 'draft', notes: '', adminNotes: '', reviewedBy: '', reviewedAt: '', submittedAt: '',
+      createdAt: now, updatedAt: now,
+    })
+  }
+
+  for (const [id, r] of saved) {
+    const live = resultForOwner(id, weekStart, weekEnd, shared)
+    results[r.id] = live
+    reports.push(r.status === 'draft' ? { ...r, totalRevenue: live.grandRevenue, bookingCount: live.bookingCount } : r)
+  }
+  // Everyone else who took money this week, whether on a room, an extra or a
+  // sale. Looking only at bookings left out staff who had just sold drinks.
+  for (const person of people) {
+    if (saved.has(person.id)) continue
+    const live = resultForOwner(person.id, weekStart, weekEnd, shared)
+    if (live.grandRevenue === 0 && live.bookingCount === 0) continue
+    addLive(person.id, person.name === person.id ? `Staff (${person.id.slice(0, 8)}…)` : person.name, live)
+  }
+  const nobody = resultForOwner('', weekStart, weekEnd, shared)
+  if (nobody.grandRevenue !== 0) addLive('', 'Unassigned', nobody)
+
+  return { reports: reports.sort((a, b) => b.totalRevenue - a.totalRevenue), results }
 }
 
 /** Get a staff member's own report history, newest first. */
 export async function getStaffAllReports(staffId: string): Promise<WeeklyRevenueReport[]> {
   try {
-    const rows = await db.hr_weekly_revenue.listAll()
+    const rows = await db.hr_weekly_revenue.listAll({ strict: true })
     return ((rows || []) as WeeklyRevenueReport[])
       .filter((r) => {
         const sid = (r as any).staffId || (r as any).staff_id || ''

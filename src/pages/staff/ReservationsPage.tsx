@@ -36,7 +36,7 @@ import { calculateNights } from '@/lib/display'
 import { CheckInDialog } from '@/components/dialogs/CheckInDialog'
 import { useCheckOut } from '@/hooks/use-check-out'
 import { CheckOutPaymentFields, buildCheckOutPayment, type CheckOutPayment } from '@/components/CheckOutPaymentFields'
-import { outstandingBalance } from '@/services/booking-payment-service'
+import { outstandingBalance, effectiveRoomPrice, roomPriceAfterDiscount } from '@/services/booking-payment-service'
 import { ClockStatusWarning } from '@/components/ClockStatusWarning'
 import { GuestChargesDialog } from '@/components/dialogs/GuestChargesDialog'
 import { ExtendStayDialog } from '@/components/dialogs/ExtendStayDialog'
@@ -240,6 +240,7 @@ export function ReservationsPage() {
   const [cancelReason, setCancelReason] = useState('')
 
   // Checkout charges summary
+  const [checkoutBooking, setCheckoutBooking] = useState<any>(null)
   const [checkoutCharges, setCheckoutCharges] = useState<BookingCharge[]>([])
   const [checkoutLoading, setCheckoutLoading] = useState(false)
   // Money taken at the desk as the guest leaves — recorded against the booking.
@@ -259,15 +260,22 @@ export function ReservationsPage() {
 
   // Fetch charges when checkout dialog opens
   useEffect(() => {
+    setCheckoutBooking(null)
     if (checkOutDialog) {
       setCheckoutAmount('')
       setCheckoutMethod((checkOutDialog as any).paymentMethod || (checkOutDialog as any).payment_method || 'cash')
       setCheckoutLoading(true)
-      bookingChargesService.getChargesForBooking(checkOutDialog.id)
-        .then(charges => setCheckoutCharges(charges))
+      // The list row carries no notes, and that is where payments and group
+      // discounts are kept: read the stored booking before showing a balance.
+      Promise.all([bookingChargesService.getChargesForBooking(checkOutDialog.id), db.bookings.get(checkOutDialog.id)])
+        .then(([charges, stored]) => {
+          if (!stored) throw new Error('Booking not found')
+          setCheckoutCharges(charges)
+          setCheckoutBooking({ ...checkOutDialog, ...stored })
+        })
         .catch(err => {
-          console.error('Failed to fetch checkout charges:', err)
-          setCheckoutCharges([])
+          console.error('Failed to load the check-out bill:', err)
+          toast.error('Could not load the bill. Close this window and try again.')
         })
         .finally(() => setCheckoutLoading(false))
     } else {
@@ -512,15 +520,8 @@ export function ReservationsPage() {
   }
 
   // Helper to get total amount (room cost + additional charges)
-  // Uses finalAmount if a discount was applied, otherwise totalPrice
   const getBookingTotal = (booking: Booking): number => {
-    // Robust price resolution:
-    // 1. finalAmount (discounted price) takes absolute priority if present
-    // 2. totalPrice (standard DB field)
-    // 3. amount (UI/LocalBooking field)
-    // 4. amountPaid (last resort for historical/partially corrupted records)
-    const roomCost = (booking.finalAmount != null && booking.finalAmount > 0) ? booking.finalAmount :
-                     (booking.totalPrice || (booking as any).amount || booking.amountPaid || 0)
+    const roomCost = booking.totalPrice != null ? roomPriceAfterDiscount(booking) : Number((booking as any).amount) || 0
     // The view sums charges per booking; chargesMap only has rows on the
     // fallback path.
     const additionalCharges = (booking as any).chargesTotal ?? (chargesMap.get(booking.id) || 0)
@@ -665,6 +666,13 @@ export function ReservationsPage() {
   // Check-out handler
 
   // Check-out handler
+  /** The notes as stored: list rows leave them out, and discounts and payments live there. */
+  const storedNotes = async (id: string): Promise<string> => {
+    const row: any = await db.bookings.get(id)
+    if (!row) throw new Error('Booking not found')
+    return row.special_requests || row.specialRequests || ''
+  }
+
   const handleDownloadInvoice = async (booking: Booking) => {
     const guest = guestMap.get(booking.guestId)
     const room = roomMap.get(booking.roomId)
@@ -689,7 +697,7 @@ export function ReservationsPage() {
         // CRITICAL: specific invoice data (discounts/charges) is in the raw specialRequests
         // The 'specialRequests' field on the booking object is cleaned for UI display
         // We must use _rawSpecialRequests or special_requests to get the metadata
-        specialRequests: (booking as any)._rawSpecialRequests || (booking as any).special_requests || booking.specialRequests,
+        specialRequests: await storedNotes(booking.id),
         guest: guest,
         room: {
           roomNumber: room.roomNumber,
@@ -732,7 +740,7 @@ export function ReservationsPage() {
     try {
       const bookingWithDetails = {
         ...booking,
-        specialRequests: (booking as any)._rawSpecialRequests || (booking as any).special_requests || booking.specialRequests,
+        specialRequests: await storedNotes(booking.id),
         guest,
         room: { roomNumber: room.roomNumber, roomType: roomTypeMap.get(room.roomTypeId)?.name || 'Standard Room' }
       }
@@ -1007,7 +1015,7 @@ export function ReservationsPage() {
                 <div>
                   <p className="text-sm font-medium text-muted-foreground">Room Cost (Paid)</p>
                   <p className="text-base font-semibold">
-                    {formatCurrencySync((checkOutDialog as any).finalAmount || (checkOutDialog as any).totalPrice || (checkOutDialog as any).amount || 0, currency)}
+                    {formatCurrencySync(effectiveRoomPrice(checkoutBooking || checkOutDialog), currency)}
                   </p>
                   {Number(checkOutDialog.discountAmount) > 0 && (
                     <p className="text-xs text-green-600">
@@ -1050,14 +1058,14 @@ export function ReservationsPage() {
                     <span className="font-medium">Grand Total</span>
                     <span className="text-xl font-bold text-primary">
                       {formatCurrencySync(
-                        ((checkOutDialog as any).finalAmount || (checkOutDialog as any).totalPrice || (checkOutDialog as any).amount || 0) + checkoutCharges.reduce((sum, c) => sum + c.amount, 0),
+                        (effectiveRoomPrice(checkoutBooking || checkOutDialog)) + checkoutCharges.reduce((sum, c) => sum + c.amount, 0),
                         currency
                       )}
                     </span>
                   </div>
                   {checkoutCharges.length > 0 && (
                     <p className="text-xs text-muted-foreground mt-1">
-                      Room: {formatCurrencySync((checkOutDialog as any).finalAmount || (checkOutDialog as any).totalPrice || (checkOutDialog as any).amount || 0, currency)} +
+                      Room: {formatCurrencySync(effectiveRoomPrice(checkoutBooking || checkOutDialog), currency)} +
                       Charges: {formatCurrencySync(checkoutCharges.reduce((sum, c) => sum + c.amount, 0), currency)}
                     </p>
                   )}
@@ -1075,9 +1083,9 @@ export function ReservationsPage() {
               </div>
             </div>
           )}
-          {checkOutDialog && !checkoutLoading && (() => {
+          {checkoutBooking && !checkoutLoading && (() => {
             const chargesTotal = checkoutCharges.reduce((sum, c) => sum + c.amount, 0)
-            const balanceDue = outstandingBalance(checkOutDialog, chargesTotal)
+            const balanceDue = outstandingBalance(checkoutBooking, chargesTotal)
             return (
               <>
                 {balanceDue > 0 && (
@@ -1107,12 +1115,12 @@ export function ReservationsPage() {
               onClick={() => handleCheckOut(
                 checkOutDialog!,
                 buildCheckOutPayment(
-                  outstandingBalance(checkOutDialog, checkoutCharges.reduce((sum, c) => sum + c.amount, 0)),
+                  outstandingBalance(checkoutBooking, checkoutCharges.reduce((sum, c) => sum + c.amount, 0)),
                   checkoutAmount,
                   checkoutMethod
                 )
               )}
-              disabled={processing || checkoutLoading}
+              disabled={processing || checkoutLoading || !checkoutBooking}
             >
               {processing ? 'Processing...' : 'Confirm Check-Out'}
             </Button>

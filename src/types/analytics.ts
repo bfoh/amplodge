@@ -42,6 +42,7 @@ export interface RevenueAnalytics {
   }
   averageDailyRate: number
   revenuePerAvailableRoom: number
+  roomNightsSold?: number
   dailyRevenueHistory: Array<{
     date: string
     revenue: number

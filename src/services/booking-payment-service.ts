@@ -14,9 +14,12 @@
  */
 
 import { db } from '@/lib/db'
+import { toCents } from '@/lib/money'
 import {
+  groupShareOf,
   parsePaymentEvents,
-  appendPaymentEvent,
+  paidSoFar,
+  recordPaymentInNotes,
   type PaymentEvent,
 } from '@/lib/payment-events'
 
@@ -30,8 +33,18 @@ export interface RecordPaymentOptions {
   staffName: string
 }
 
-/** Room price the booking is actually worth, after any discount. */
+/**
+ * What the booking itself is worth: the room price after any discount, plus its
+ * share of charges and discounts put on the whole reservation at booking time.
+ */
 export function effectiveRoomPrice(booking: any): number {
+  const gross = Number(booking?.totalPrice ?? booking?.total_price ?? 0) || 0
+  const share = groupShareOf(booking?.special_requests || booking?.specialRequests, gross)
+  return Math.max(0, toCents(roomPriceAfterDiscount(booking) + share.charges - share.discount))
+}
+
+/** The room price less the discount recorded on the booking itself. */
+export function roomPriceAfterDiscount(booking: any): number {
   const gross = Number(booking?.totalPrice ?? booking?.total_price ?? 0) || 0
   const discount = Number(booking?.discountAmount ?? booking?.discount_amount ?? 0) || 0
   if (discount <= 0) return gross
@@ -59,7 +72,6 @@ export async function recordBookingPayment(opts: RecordPaymentOptions): Promise<
   if (!booking) throw new Error(`recordBookingPayment: booking ${opts.bookingId} not found`)
 
   const specialReq: string = booking.special_requests || booking.specialRequests || ''
-  const priorEvents = parsePaymentEvents(specialReq)
 
   const event: PaymentEvent = {
     stage: opts.stage,
@@ -71,35 +83,7 @@ export async function recordBookingPayment(opts: RecordPaymentOptions): Promise<
     paidAt: new Date().toISOString(),
   }
 
-  let updated = appendPaymentEvent(specialReq, event)
-
-  // Keep amountPaid in step with the events.
-  //
-  // With events already on the row their total IS the amount paid, and using it
-  // makes a replayed stage idempotent. Without them the row predates event
-  // recording, and its stored figure is the only history there is — so add to
-  // it rather than replacing it with this one payment.
-  const pdMatch = updated.match(/<!-- PAYMENT_DATA:(.*?) -->/)
-  let payment: any = { amountPaid: 0, paymentStatus: 'pending', perRoom: true }
-  if (pdMatch?.[1]) {
-    try {
-      payment = { ...payment, ...JSON.parse(pdMatch[1]) }
-    } catch { /* keep defaults */ }
-  }
-
-  const eventsTotal = parsePaymentEvents(updated).reduce((s, e) => s + (Number(e.amount) || 0), 0)
-  const amountPaid = priorEvents.length > 0
-    ? Math.round(eventsTotal * 100) / 100
-    : Math.round(((Number(payment.amountPaid) || 0) + amount) * 100) / 100
-
-  const roomPrice = effectiveRoomPrice(booking)
-  const paymentStatus = roomPrice > 0 && amountPaid >= roomPrice ? 'full' : 'part'
-
-  const comment = `<!-- PAYMENT_DATA:${JSON.stringify({ ...payment, amountPaid, paymentStatus, perRoom: true })} -->`
-  updated = pdMatch
-    ? updated.replace(/<!-- PAYMENT_DATA:.*? -->/, comment)
-    : `${updated}\n\n${comment}`.trim()
-
+  const updated = recordPaymentInNotes(specialReq, event, effectiveRoomPrice(booking))
   await db.bookings.update(opts.bookingId, { specialRequests: updated })
 }
 
@@ -113,15 +97,9 @@ export function outstandingBalance(booking: any, chargesTotal: number = 0): numb
   return Math.max(0, Math.round(owed * 100) / 100)
 }
 
-/** What the guest has paid on a booking so far: amountPaid, or the PAYMENT_DATA total in its notes. */
+/** What the guest has paid on a booking so far: from its notes where they hold payments, else the row's own figure. */
 export function amountPaidOf(booking: any): number {
   const specialReq: string = booking?.special_requests || booking?.specialRequests || ''
-  let paid = Number(booking?.amountPaid ?? 0) || 0
-  if (!paid) {
-    const m = specialReq.match(/<!-- PAYMENT_DATA:(.*?) -->/)
-    if (m?.[1]) {
-      try { paid = Number(JSON.parse(m[1]).amountPaid) || 0 } catch { /* ignore */ }
-    }
-  }
-  return paid
+  if (parsePaymentEvents(specialReq).length > 0) return paidSoFar(specialReq)
+  return Number(booking?.amountPaid ?? 0) || paidSoFar(specialReq)
 }

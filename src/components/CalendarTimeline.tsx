@@ -344,6 +344,7 @@ export function CalendarTimeline({
           })
         } catch (payErr) {
           console.error('[CalendarTimeline] Failed to record check-out payment:', payErr)
+          toast.error('The payment was not saved. Write it down and tell a manager.', { duration: 15000 })
         }
       }
       // Use booking engine to handle status update, timestamps, room status, logs, and cleanup tasks

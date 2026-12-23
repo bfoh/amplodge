@@ -1,3 +1,4 @@
+import { toCents } from '@/lib/money'
 import { db, auth } from '@/lib/db'
 import { supabase } from '@/lib/supabase'
 import { BookingCharge, ChargeCategory } from '@/types'
@@ -158,7 +159,10 @@ class BookingChargesService {
                 byBooking.get(key)!.push(charge)
             }
         } catch (error) {
+            // Never answer "no charges" when they could not be read: the bill
+            // would be short and look complete.
             console.error('[BookingChargesService] Failed to fetch charges for bookings:', error)
+            throw error
         }
         return byBooking
     }
@@ -168,12 +172,11 @@ class BookingChargesService {
             const charges = await db.bookingCharges.list({
                 where: { bookingId },
                 orderBy: { createdAt: 'desc' },
-                limit: 100
             })
             return (charges || []).map(enrichCharge)
         } catch (error) {
             console.error('[BookingChargesService] Error fetching charges:', error)
-            return []
+            throw error
         }
     }
 
@@ -228,7 +231,7 @@ class BookingChargesService {
      */
     async addCharge(data: CreateChargeData): Promise<BookingCharge | null> {
         try {
-            const amount = data.quantity * data.unitPrice
+            const amount = toCents(data.quantity * data.unitPrice)
 
             // Every charge must record who took the money. A caller that forgets
             // to pass it used to store null, and a charge belonging to nobody is
@@ -336,7 +339,7 @@ class BookingChargesService {
 
             const quantity = data.quantity ?? ex.quantity
             const unitPrice = data.unitPrice ?? ex.unitPrice
-            const amount = quantity * unitPrice
+            const amount = toCents(quantity * unitPrice)
 
             const { paymentMethod: _pm, notes: _n, ...rest } = data  // strip from spread
             const updated = await db.bookingCharges.update(chargeId, {

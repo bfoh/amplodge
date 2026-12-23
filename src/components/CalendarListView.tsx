@@ -121,6 +121,7 @@ export function CalendarListView({
           })
         } catch (payErr) {
           console.error('[CalendarListView] Failed to record check-out payment:', payErr)
+          toast.error('The payment was not saved. Write it down and tell a manager.', { duration: 15000 })
         }
       }
 
