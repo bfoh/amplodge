@@ -53,6 +53,7 @@ export function CheckOutDialog({
     // Fetch charges when dialog opens
     useEffect(() => {
         if (open && booking) {
+            setCollectedAmount('')
             setCollectedMethod(booking.paymentMethod || booking.payment_method || booking.payment?.method || 'cash')
             setLoading(true)
             const bookingId = booking.remoteId || booking.id || booking._id
@@ -111,7 +112,8 @@ export function CheckOutDialog({
 
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
-            <DialogContent className="max-w-md">
+            {/* Only the details scroll: the payment and Confirm stay on screen however many charges there are. */}
+            <DialogContent className="flex max-w-md flex-col">
                 <DialogHeader>
                     <DialogTitle>Confirm Guest Check-Out</DialogTitle>
                     <DialogDescription>
@@ -119,7 +121,7 @@ export function CheckOutDialog({
                     </DialogDescription>
                 </DialogHeader>
 
-                <div className="space-y-4 py-4">
+                <div className="-mx-6 min-h-24 flex-1 space-y-4 overflow-y-auto px-6 py-4">
                     {/* Guest & Room Info */}
                     <div className="grid grid-cols-2 gap-4">
                         <div>
@@ -225,16 +227,6 @@ export function CheckOutDialog({
                         </div>
                     )}
 
-                    <CheckOutPaymentFields
-                        balanceDue={remainingBalance}
-                        amount={collectedAmount}
-                        method={collectedMethod}
-                        onAmountChange={setCollectedAmount}
-                        onMethodChange={setCollectedMethod}
-                        currency={currency}
-                        disabled={processing}
-                    />
-
                     {/* What happens next */}
                     <div className="rounded-lg bg-blue-50 p-4 border border-blue-200">
                         <p className="text-sm font-medium text-blue-900">What happens next?</p>
@@ -247,13 +239,25 @@ export function CheckOutDialog({
                     </div>
                 </div>
 
+                {!loading && (
+                    <CheckOutPaymentFields
+                        balanceDue={remainingBalance}
+                        amount={collectedAmount}
+                        method={collectedMethod}
+                        onAmountChange={setCollectedAmount}
+                        onMethodChange={setCollectedMethod}
+                        currency={currency}
+                        disabled={processing}
+                    />
+                )}
+
                 <DialogFooter>
                     <Button variant="outline" onClick={() => onOpenChange(false)} disabled={processing}>
                         Cancel
                     </Button>
                     <Button
                         onClick={() => onConfirm(buildCheckOutPayment(remainingBalance, collectedAmount, collectedMethod))}
-                        disabled={processing}
+                        disabled={processing || loading}
                     >
                         {processing ? 'Processing...' : 'Confirm Check-Out'}
                     </Button>

@@ -975,7 +975,8 @@ export function ReservationsPage() {
 
       {/* Check-Out Dialog */}
       <Dialog open={!!checkOutDialog} onOpenChange={(open) => !open && setCheckOutDialog(null)}>
-        <DialogContent>
+        {/* Only the details scroll: the payment and Confirm stay on screen however many charges there are. */}
+        <DialogContent className="flex flex-col">
           <DialogHeader>
             <DialogTitle>Confirm Guest Check-Out</DialogTitle>
             <DialogDescription>
@@ -983,7 +984,7 @@ export function ReservationsPage() {
             </DialogDescription>
           </DialogHeader>
           {checkOutDialog && (
-            <div className="space-y-4 py-4">
+            <div className="-mx-6 min-h-24 flex-1 space-y-4 overflow-y-auto px-6 py-4">
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <p className="text-sm font-medium text-muted-foreground">Guest Name</p>
@@ -1008,7 +1009,7 @@ export function ReservationsPage() {
                   <p className="text-base font-semibold">
                     {formatCurrencySync((checkOutDialog as any).finalAmount || (checkOutDialog as any).totalPrice || (checkOutDialog as any).amount || 0, currency)}
                   </p>
-                  {checkOutDialog.discountAmount && checkOutDialog.discountAmount > 0 && (
+                  {Number(checkOutDialog.discountAmount) > 0 && (
                     <p className="text-xs text-green-600">
                       Discount applied: -{formatCurrencySync(checkOutDialog.discountAmount, currency)}
                     </p>
@@ -1063,30 +1064,6 @@ export function ReservationsPage() {
                 </div>
               )}
 
-              {!checkoutLoading && (() => {
-                const chargesTotal = checkoutCharges.reduce((sum, c) => sum + c.amount, 0)
-                const balanceDue = outstandingBalance(checkOutDialog, chargesTotal)
-                return (
-                  <>
-                    {balanceDue > 0 && (
-                      <div className="flex justify-between text-sm">
-                        <span className="text-muted-foreground">Balance due</span>
-                        <span className="font-bold text-amber-600">{formatCurrencySync(balanceDue, currency)}</span>
-                      </div>
-                    )}
-                    <CheckOutPaymentFields
-                      balanceDue={balanceDue}
-                      amount={checkoutAmount}
-                      method={checkoutMethod}
-                      onAmountChange={setCheckoutAmount}
-                      onMethodChange={setCheckoutMethod}
-                      currency={currency}
-                      disabled={processing}
-                    />
-                  </>
-                )
-              })()}
-
               <div className="rounded-lg bg-blue-50 p-4 border border-blue-200">
                 <p className="text-sm font-medium text-blue-900">What happens next?</p>
                 <ul className="mt-2 text-sm text-blue-700 space-y-1">
@@ -1098,6 +1075,29 @@ export function ReservationsPage() {
               </div>
             </div>
           )}
+          {checkOutDialog && !checkoutLoading && (() => {
+            const chargesTotal = checkoutCharges.reduce((sum, c) => sum + c.amount, 0)
+            const balanceDue = outstandingBalance(checkOutDialog, chargesTotal)
+            return (
+              <>
+                {balanceDue > 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">Balance due</span>
+                    <span className="font-bold text-amber-600">{formatCurrencySync(balanceDue, currency)}</span>
+                  </div>
+                )}
+                <CheckOutPaymentFields
+                  balanceDue={balanceDue}
+                  amount={checkoutAmount}
+                  method={checkoutMethod}
+                  onAmountChange={setCheckoutAmount}
+                  onMethodChange={setCheckoutMethod}
+                  currency={currency}
+                  disabled={processing}
+                />
+              </>
+            )
+          })()}
           <ClockStatusWarning className="mb-2" />
           <DialogFooter>
             <Button variant="outline" onClick={() => setCheckOutDialog(null)} disabled={processing}>
@@ -1112,7 +1112,7 @@ export function ReservationsPage() {
                   checkoutMethod
                 )
               )}
-              disabled={processing}
+              disabled={processing || checkoutLoading}
             >
               {processing ? 'Processing...' : 'Confirm Check-Out'}
             </Button>

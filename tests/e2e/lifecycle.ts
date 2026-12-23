@@ -281,6 +281,40 @@ async function scenarioBalanceHelper() {
   check('replayed check-out payment does not double count', money(pd.amountPaid), 350)
 }
 
+/**
+ * Reservations hands check-out a reservations_list row, whose special_requests
+ * is always ''. Recording a payment from that row used to write the empty blob
+ * back, wiping the room payment, the guest snapshot and the group link.
+ */
+async function scenarioCheckOutFromListRow() {
+  await seed()
+  await makeBooking({ room: '101', roomId: 'r101', amount: 350, paid: 350 })
+  const full: any = (await db.bookings.list({}))[0]
+  const extras = '<!-- GUEST_SNAPSHOT:{"name":"Guest 101"} -->\n\n<!-- GROUP_DATA:{"groupId":"g1"} -->'
+  await db.bookings.update(full.id, { specialRequests: `${full.special_requests}\n\n${extras}`, status: 'checked-in' })
+  await bookingChargesService.addCharge({ bookingId: full.id, description: 'Bottled Water', category: 'minibar', quantity: 1, unitPrice: 10, createdBy: STAFF_A.id })
+  await bookingChargesService.addCharge({ bookingId: full.id, description: 'coke', category: 'minibar', quantity: 1, unitPrice: 30, createdBy: STAFF_A.id })
+
+  const listRow = { ...full, special_requests: '', specialRequests: undefined, _rawSpecialRequests: '', amountPaid: 350 }
+  const due = outstandingBalance(listRow, 40)
+  check('list row: only the charges are due', due, 40)
+
+  const { checkOut } = useCheckOut()
+  const ok = await checkOut({
+    booking: listRow, room: { id: 'r101', roomNumber: '101' },
+    guest: { id: full.guestId, name: 'Guest 101', email: 'g101@x.com' },
+    user: STAFF_B, payment: { amount: due, method: 'cash' },
+  })
+  const after: any = await db.bookings.get(full.id)
+  const blob: string = after.special_requests || ''
+  const events = JSON.parse(blob.match(/<!-- PAYMENT_EVENTS:(.*?) -->/)?.[1] || '[]')
+  const paid = JSON.parse(blob.match(/<!-- PAYMENT_DATA:(.*?) -->/)?.[1] || '{}')
+  check('list row: check-out with charges succeeds', [ok, after.status], [true, 'checked-out'])
+  check('list row: the room payment survives check-out', events.map((e: any) => [e.stage, e.amount]), [['booking', 350], ['checkout', 40]])
+  check('list row: paid total is room + charges', [paid.amountPaid, paid.paymentStatus], [390, 'full'])
+  check('list row: guest snapshot and group link survive', [blob.includes('GUEST_SNAPSHOT'), blob.includes('GROUP_DATA')], [true, true])
+}
+
 ;(async () => {
   const scenarios: Array<[string, () => Promise<void>]> = [
     ['deposit → check-in balance', scenarioDepositThenBalance],
@@ -292,6 +326,7 @@ async function scenarioBalanceHelper() {
     ['cancelled booking', scenarioCancelled],
     ['invoice math', scenarioInvoiceMath],
     ['balance + payment recording', scenarioBalanceHelper],
+    ['check-out from a Reservations list row', scenarioCheckOutFromListRow],
   ]
   for (const [name, fn] of scenarios) {
     results.push(`\n── ${name}`)

@@ -68,7 +68,6 @@ export function useCheckOut() {
                         splits: payment?.splits,
                         staffId: user?.id || '',
                         staffName,
-                        booking,
                     })
                 }
             } catch (paymentErr) {

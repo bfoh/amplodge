@@ -28,8 +28,6 @@ export interface RecordPaymentOptions {
   splits?: Array<{ method: string; amount: number }>
   staffId: string
   staffName: string
-  /** Pre-fetched booking row, when the caller already has it. */
-  booking?: any
 }
 
 /** Room price the booking is actually worth, after any discount. */
@@ -53,7 +51,11 @@ export async function recordBookingPayment(opts: RecordPaymentOptions): Promise<
   const amount = Math.round((Number(opts.amount) || 0) * 100) / 100
   if (amount <= 0) return
 
-  const booking = opts.booking ?? await db.bookings.get(opts.bookingId)
+  // Always read the stored row. special_requests is rewritten whole below, and
+  // the rows pages hold may not carry it (the Reservations list blanks it), so
+  // writing from a caller's copy would erase earlier payments, the guest
+  // snapshot and the group link.
+  const booking: any = await db.bookings.get(opts.bookingId)
   if (!booking) throw new Error(`recordBookingPayment: booking ${opts.bookingId} not found`)
 
   const specialReq: string = booking.special_requests || booking.specialRequests || ''
