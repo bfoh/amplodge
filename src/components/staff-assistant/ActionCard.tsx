@@ -1,3 +1,10 @@
+import { formatCurrencySync } from '@/lib/utils'
+import { useCurrency } from '@/hooks/use-currency'
+import { bookingChargesService } from '@/services/booking-charges-service'
+import { outstandingBalance } from '@/services/booking-payment-service'
+import { chargesOwed } from '@/lib/charge-payments'
+import { deskPayment, NO_PAYMENT_YET, paymentProblem, type PaymentRow } from '@/lib/payment-rows'
+import { PaymentRows } from '@/components/PaymentRows'
 import { useState } from 'react'
 import { CheckCircle2, XCircle, Loader2, AlertTriangle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -5,7 +12,7 @@ import { useCheckIn } from '@/hooks/use-check-in'
 import { useCheckOut } from '@/hooks/use-check-out'
 import { useStaffRole } from '@/hooks/use-staff-role'
 import { hasPermission } from '@/lib/rbac'
-import { auth } from '@/lib/db'
+import { auth, db } from '@/lib/db'
 import { ClockStatusWarning } from '@/components/ClockStatusWarning'
 import { promptKeyCards, promptUpdateCards } from '@/services/key-card-prompt'
 
@@ -23,7 +30,7 @@ function describeAction(name: string, args: any): string {
     case 'createBooking':
       return `Create a booking for ${args.guestName} (${args.guestEmail}${args.guestPhone ? `, ${args.guestPhone}` : ''}) — Room ${args.roomNumberOrType}, ${args.checkIn} → ${args.checkOut}${args.amountCollected ? `, collecting GH₵${args.amountCollected} (${args.paymentMethod})` : ' (nothing collected yet)'}.`
     case 'checkInGuest':
-      return `Check in ${args.guestNameOrBookingRef}${args.amountCollected ? `, collecting GH₵${args.amountCollected} in ${args.paymentMethod}` : ` (${args.paymentMethod})`}.`
+      return `Check in ${args.guestNameOrBookingRef}${args.amountCollected ? `, collecting GH₵${args.amountCollected} in ${args.paymentMethod}` : ' (no payment recorded)'}.`
     case 'checkOutGuest':
       return `Check out ${args.guestNameOrBookingRef} and send their invoice.`
     case 'extendStay':
@@ -65,6 +72,10 @@ export function ActionCard({
   const [busy, setBusy] = useState(false)
   const { checkIn } = useCheckIn()
   const { checkOut } = useCheckOut()
+  const { currency } = useCurrency()
+  // A check-out with a balance asks how it was paid before anything is saved.
+  const [bill, setBill] = useState<{ due: number } | null>(null)
+  const [paymentRows, setPaymentRows] = useState<PaymentRow[]>(NO_PAYMENT_YET)
   const { role, staffRecord } = useStaffRole()
 
   const handleConfirm = async () => {
@@ -109,7 +120,20 @@ export function ActionCard({
           onResolved(target)
           return
         }
-        const ok = await checkOut({ booking: target.booking, room: target.room, guest: target.guest, roomTypeName: target.roomTypeName, user })
+        const [stored, charges] = await Promise.all([
+          db.bookings.get(target.booking.id),
+          bookingChargesService.getChargesForBooking(target.booking.id),
+        ])
+        if (!stored) throw new Error('This booking no longer exists')
+        const due = outstandingBalance({ ...target.booking, ...(stored as any) }, chargesOwed(charges))
+        // Ask first, and again if the bill changed while the question was open.
+        if (due > 0 && bill?.due !== due) {
+          setPaymentRows(NO_PAYMENT_YET())
+          setBill({ due })
+          return
+        }
+        const payment = deskPayment(paymentRows, due)
+        const ok = await checkOut({ booking: target.booking, room: target.room, guest: target.guest, roomTypeName: target.roomTypeName, user, payment })
         onResolved(ok
           ? { ok: true, humanSummary: `Checked out ${target.guest?.name || 'guest'}. Invoice sent.` }
           : { ok: false, error: 'Check-out failed. See the toast notification for details.' })
@@ -155,8 +179,14 @@ export function ActionCard({
     <div className="rounded-lg border border-primary/20 bg-primary/5 px-3 py-3 text-sm space-y-3">
       <p className="text-foreground">{describeAction(name, args)}</p>
       {CLOCK_GATED_TOOLS.has(name) && <ClockStatusWarning />}
+      {bill && (
+        <div className="space-y-2">
+          <p className="font-medium">{formatCurrencySync(bill.due, currency)} is due. How did the guest pay?</p>
+          <PaymentRows mode="desk" rows={paymentRows} onChange={setPaymentRows} due={bill.due} currency={currency} disabled={busy} />
+        </div>
+      )}
       <div className="flex gap-2">
-        <Button size="sm" onClick={handleConfirm} disabled={busy} className="h-8">
+        <Button size="sm" onClick={handleConfirm} disabled={busy || (!!bill && !!paymentProblem('desk', paymentRows, bill.due))} className="h-8">
           {busy ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : null}
           Confirm
         </Button>

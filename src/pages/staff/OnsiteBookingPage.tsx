@@ -1,3 +1,5 @@
+import { mainMethod, NO_PAYMENT_YET, resolveRows, splitAcrossRooms, type PaymentRow } from '@/lib/payment-rows'
+import { BookingPaymentFields, bookingPaymentProblem, type BookingPaymentType } from '@/components/PaymentRows'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -20,7 +22,7 @@ import { sendTransactionalEmail } from '@/services/email-service'
 import { sendBookingConfirmationSMS } from '@/services/sms-service'
 import { activityLogService } from '@/services/activity-log-service'
 import { buildBookingPaymentEvent, appendPaymentEvent } from '@/lib/payment-events'
-import { allocateByWeight } from '@/lib/money'
+import { allocateByWeight, toCents } from '@/lib/money'
 import { ClockStatusWarning } from '@/components/ClockStatusWarning'
 import { createInvoiceData, buildOnsiteGroupReceiptData } from '@/services/invoice-service'
 import { promptPrintReceipt, promptPrintGroupReceipt } from '@/services/receipt-print'
@@ -71,12 +73,9 @@ export function OnsiteBookingPage() {
     address: '',
     specialRequests: ''
   })
-  const [paymentSplits, setPaymentSplits] = useState<Array<{ method: string; amount: number }>>(
-    [{ method: 'cash', amount: 0 }]
-  )
-  const [paymentType, setPaymentType] = useState<'full' | 'part' | 'pending'>('pending')
-  const [amountPaid, setAmountPaid] = useState<number>(0)
-  
+  const [paymentRows, setPaymentRows] = useState<PaymentRow[]>(NO_PAYMENT_YET)
+  const [paymentChoice, setPaymentChoice] = useState<BookingPaymentType>('')
+
   // Billing Adjustments State
   const [additionalCharges, setAdditionalCharges] = useState<{ id: string, description: string, amount: number }[]>([])
   const [discountType, setDiscountType] = useState<'percentage' | 'fixed'>('fixed')
@@ -244,6 +243,12 @@ export function OnsiteBookingPage() {
       toast.error('Please fill in all required fields and select at least one room')
       return
     }
+    const paymentIssue = bookingPaymentProblem(paymentChoice, paymentRows, grandTotal)
+    if (paymentIssue) {
+      toast.error(paymentIssue)
+      return
+    }
+    const paymentType: 'full' | 'part' | 'pending' = paymentChoice === 'full' || paymentChoice === 'part' ? paymentChoice : 'pending'
     submittingRef.current = true
     
     setLoading(true)
@@ -251,13 +256,10 @@ export function OnsiteBookingPage() {
       const isSingleRoom = cart.length === 1
 
       // Derive split-payment values
-      const splitsPaidTotal = paymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-      const primaryPaymentMethod: any = paymentType === 'pending'
-        ? 'not_paid'
-        : paymentSplits.reduce((a, b) => b.amount > a.amount ? b : a, paymentSplits[0]).method
-      const paymentSplitsData = paymentType !== 'pending' && paymentSplits.filter(s => s.amount > 0).length > 1
-        ? paymentSplits.filter(s => s.amount > 0).map(s => ({ method: s.method, amount: s.amount }))
-        : undefined
+      const paidRows = paymentType === 'pending' ? [] : resolveRows(paymentType, paymentRows, grandTotal).filter(r => r.amount > 0)
+      const splitsPaidTotal = toCents(paidRows.reduce((sum, r) => sum + r.amount, 0))
+      const amountPaid = splitsPaidTotal
+      const primaryPaymentMethod: any = mainMethod(paidRows) || 'not_paid'
 
       // How much of the money collected belongs to each room in the cart.
       //
@@ -275,6 +277,7 @@ export function OnsiteBookingPage() {
         : paymentType === 'part' ? splitsPaidTotal : 0
       const cartRoomTotals = cart.map(item => Number(item.price) * differenceInDays(item.checkOut, item.checkIn))
       const paidPerItem = allocateByWeight(cartRoomTotals, collectedTotal)
+      const splitsPerItem = splitAcrossRooms(paidRows, paidPerItem)
 
       // Build a booking data object for a single cart item
       const staffName = user?.user_metadata?.full_name || user?.email || 'Staff'
@@ -284,6 +287,9 @@ export function OnsiteBookingPage() {
 
         // Payment amount belonging to THIS room.
         const itemPaymentAmount = paidPerItem[index] ?? 0
+        const itemSplits = splitsPerItem[index] ?? []
+        const itemMethod: any = mainMethod(itemSplits) || primaryPaymentMethod
+        const paymentSplitsData = itemSplits.length > 1 ? itemSplits : undefined
 
         const assigned = guestAssignments[item.id] || { name: guestInfo.name, email: guestInfo.email }
 
@@ -293,7 +299,7 @@ export function OnsiteBookingPage() {
           amount: itemPaymentAmount,
           staffId: user?.id || '',
           staffName,
-          method: primaryPaymentMethod,
+          method: itemMethod,
           splits: paymentSplitsData,
         })
         const specialRequests = appendPaymentEvent(guestInfo.specialRequests || '', bookingEvent!)
@@ -316,13 +322,13 @@ export function OnsiteBookingPage() {
           status: 'confirmed' as const,
           source: 'reception' as const,
           payment: {
-            method: primaryPaymentMethod as 'cash' | 'mobile_money' | 'card' | 'not_paid',
+            method: itemMethod as 'cash' | 'mobile_money' | 'card' | 'not_paid',
             status: (paymentType === 'full' ? 'completed' : 'pending') as 'completed' | 'pending',
             amount: itemPaymentAmount,
             reference: `PAY-${Date.now()}-${index}`,
             paidAt: paymentType !== 'pending' ? new Date().toISOString() : undefined
           },
-          paymentMethod: primaryPaymentMethod,
+          paymentMethod: itemMethod,
           paymentSplits: paymentSplitsData,
           // Each room records only the money that belongs to it. Storing the
           // group-wide figure on every room made every consumer (revenue
@@ -419,7 +425,7 @@ export function OnsiteBookingPage() {
               amount: grandTotal,
               source: 'onsite/walk-in',
               paymentMethod: primaryPaymentMethod,
-              paymentSplits: paymentSplitsData,
+              paymentSplits: paidRows.length > 1 ? paidRows : undefined,
               paymentType,
               createdAt: new Date().toISOString()
             },
@@ -542,7 +548,7 @@ export function OnsiteBookingPage() {
               amount: grandTotal,
               source: 'onsite/group',
               paymentMethod: primaryPaymentMethod,
-              paymentSplits: paymentSplitsData,
+              paymentSplits: paidRows.length > 1 ? paidRows : undefined,
               paymentType,
               createdAt: new Date().toISOString()
             },
@@ -1158,150 +1164,15 @@ export function OnsiteBookingPage() {
                   <p className="text-sm">{guestInfo.email}</p>
                   {guestInfo.phone && <p className="text-sm">{guestInfo.phone}</p>}
                 </div>
-                {/* Payment Type */}
-                <div className="bg-secondary/50 p-6 rounded-lg space-y-4">
-                  <h3 className="font-semibold">Payment Status</h3>
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPaymentType('full')
-                        setAmountPaid(grandTotal)
-                        setPaymentSplits(prev => [{ method: prev[0]?.method === 'not_paid' ? 'cash' : (prev[0]?.method || 'cash'), amount: grandTotal }])
-                      }}
-                      className={`p-2 sm:p-3 rounded-lg border-2 text-center transition-all ${paymentType === 'full'
-                        ? 'border-green-500 bg-green-50 text-green-700'
-                        : 'border-gray-200 hover:border-gray-300'
-                        }`}
-                    >
-                      <div className="font-semibold text-xs sm:text-sm">💰 Full</div>
-                      <div className="text-[10px] sm:text-xs text-muted-foreground mt-0.5 hidden sm:block">Paid in full</div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPaymentType('part')
-                        setAmountPaid(0)
-                        setPaymentSplits([{ method: 'cash', amount: 0 }])
-                      }}
-                      className={`p-2 sm:p-3 rounded-lg border-2 text-center transition-all ${paymentType === 'part'
-                        ? 'border-amber-500 bg-amber-50 text-amber-700'
-                        : 'border-gray-200 hover:border-gray-300'
-                        }`}
-                    >
-                      <div className="font-semibold text-xs sm:text-sm">💸 Part</div>
-                      <div className="text-[10px] sm:text-xs text-muted-foreground mt-0.5 hidden sm:block">Partial amount</div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPaymentType('pending')
-                        setAmountPaid(0)
-                        setPaymentSplits([{ method: 'cash', amount: 0 }])
-                      }}
-                      className={`p-2 sm:p-3 rounded-lg border-2 text-center transition-all ${paymentType === 'pending'
-                        ? 'border-red-500 bg-red-50 text-red-700'
-                        : 'border-gray-200 hover:border-gray-300'
-                        }`}
-                    >
-                      <div className="font-semibold text-xs sm:text-sm">⏳ Later</div>
-                      <div className="text-[10px] sm:text-xs text-muted-foreground mt-0.5 hidden sm:block">No payment yet</div>
-                    </button>
-                  </div>
-
-                  {/* Split Payment Rows — shown when Full or Part Payment selected */}
-                  {paymentType !== 'pending' && (
-                    <div className="space-y-2 pt-1">
-                      <label className="block text-sm font-medium">
-                        {paymentType === 'full' ? 'Payment Method' : 'Payment Method(s) & Amounts'}
-                      </label>
-                      {paymentSplits.map((split, i) => (
-                        <div key={i} className="flex items-center gap-2">
-                          <Select value={split.method} onValueChange={v => setPaymentSplits(prev => prev.map((s, j) => j === i ? { ...s, method: v } : s))}>
-                            <SelectTrigger className="w-32 sm:w-44 shrink-0">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="cash">💵 Cash</SelectItem>
-                              <SelectItem value="mobile_money">📱 Mobile Money</SelectItem>
-                              <SelectItem value="card">💳 Card</SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <div className="relative flex-1">
-                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-sm">
-                              {getCurrencySymbol(currency)}
-                            </span>
-                            <Input
-                              type="number"
-                              min="0"
-                              step="1"
-                              value={split.amount || ''}
-                              onChange={e => {
-                                const val = parseFloat(e.target.value) || 0
-                                setPaymentSplits(prev => prev.map((s, j) => j === i ? { ...s, amount: val } : s))
-                                if (paymentSplits.length === 1) setAmountPaid(val)
-                              }}
-                              className="pl-8"
-                            />
-                          </div>
-                          {paymentSplits.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => setPaymentSplits(prev => prev.filter((_, j) => j !== i))}
-                              className="text-destructive hover:text-destructive/80 p-1 rounded hover:bg-destructive/10 transition-colors shrink-0"
-                            >
-                              <XIcon className="w-4 h-4" />
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                      {/* Running total for multi-splits */}
-                      {paymentSplits.length > 1 && (() => {
-                        const splitTotal = paymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-                        const target = paymentType === 'full' ? grandTotal : splitTotal
-                        const diff = (paymentType === 'full' ? grandTotal : 0) - splitTotal
-                        return (
-                          <div className="flex justify-between text-xs px-1">
-                            <span className="text-muted-foreground">Splits total</span>
-                            <span className={diff === 0 || paymentType === 'part' ? 'text-emerald-600 font-semibold' : 'text-amber-600 font-semibold'}>
-                              {formatCurrencySync(splitTotal, currency)}
-                              {paymentType === 'full' && diff > 0 && ` · ${formatCurrencySync(diff, currency)} short`}
-                              {paymentType === 'full' && diff < 0 && ` · ${formatCurrencySync(Math.abs(diff), currency)} over`}
-                              {(paymentType === 'part' || diff === 0) && ' ✓'}
-                            </span>
-                          </div>
-                        )
-                      })()}
-                      <button
-                        type="button"
-                        onClick={() => setPaymentSplits(prev => [...prev, { method: 'cash', amount: 0 }])}
-                        className="flex items-center gap-1.5 text-xs text-primary hover:underline"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Add another payment method
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Payment Summary */}
-                  <div className="bg-white rounded-lg p-4 border space-y-2">
-                    <div className="flex justify-between text-sm">
-                      <span className="text-muted-foreground">Grand Total:</span>
-                      <span className="font-semibold">{formatCurrencySync(grandTotal, currency)}</span>
-                    </div>
-                    <div className="flex justify-between text-sm">
-                      <span className="text-muted-foreground">Amount Paid:</span>
-                      <span className="font-semibold text-green-600">
-                        {formatCurrencySync(paymentType === 'full' ? grandTotal : paymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0), currency)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-sm border-t pt-2">
-                      <span className="font-medium">Balance Due:</span>
-                      <span className={`font-bold ${(grandTotal - (paymentType === 'full' ? grandTotal : paymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0))) > 0 ? 'text-red-600' : 'text-green-600'}`}>
-                        {formatCurrencySync(Math.max(0, grandTotal - (paymentType === 'full' ? grandTotal : paymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0))), currency)}
-                      </span>
-                    </div>
-                  </div>
+                <div className="bg-secondary/50 p-6 rounded-lg">
+                  <BookingPaymentFields
+                    type={paymentChoice}
+                    rows={paymentRows}
+                    due={grandTotal}
+                    currency={currency}
+                    disabled={loading}
+                    onChange={(type, rows) => { setPaymentChoice(type); setPaymentRows(rows) }}
+                  />
                 </div>
               </div>
             )}
@@ -1330,7 +1201,7 @@ export function OnsiteBookingPage() {
                 </Button>
               ) : (
                 <Button onClick={handleBooking} disabled={loading}>
-                  {loading ? 'Processing...' : 'Complete Booking & Collect Payment'}
+                  {loading ? 'Processing...' : 'Complete Booking'}
                 </Button>
               )}
             </div>

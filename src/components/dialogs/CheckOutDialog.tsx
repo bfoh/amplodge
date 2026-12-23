@@ -1,3 +1,5 @@
+import { deskPayment, NO_PAYMENT_YET, paymentProblem, type DeskPayment, type PaymentRow } from '@/lib/payment-rows'
+import { PaymentRows } from '@/components/PaymentRows'
 import { chargesPaid } from '@/lib/charge-payments'
 import { useState, useEffect } from 'react'
 import { format } from 'date-fns'
@@ -18,9 +20,8 @@ import { BookingCharge } from '@/types'
 import { bookingChargesService, CHARGE_CATEGORIES } from '@/services/booking-charges-service'
 import { calculateNights } from '@/lib/display'
 import { amountPaidOf, effectiveRoomPrice } from '@/services/booking-payment-service'
-import { CheckOutPaymentFields, buildCheckOutPayment, type CheckOutPayment } from '@/components/CheckOutPaymentFields'
 
-export type { CheckOutPayment }
+export type CheckOutPayment = DeskPayment
 
 
 interface CheckOutDialogProps {
@@ -47,17 +48,13 @@ export function CheckOutDialog({
     const [charges, setCharges] = useState<BookingCharge[]>([])
     const [loading, setLoading] = useState(false)
     const [loadFailed, setLoadFailed] = useState(false)
-    // What the guest hands over now. Prefilled with the outstanding balance —
-    // the common case — but editable, because staff sometimes take a different
-    // figure and the amount recorded must be the amount actually collected.
-    const [collectedAmount, setCollectedAmount] = useState<string>('')
-    const [collectedMethod, setCollectedMethod] = useState<string>('cash')
+    // What the guest hands over now. Unanswered until staff say how they paid.
+    const [paymentRows, setPaymentRows] = useState<PaymentRow[]>(NO_PAYMENT_YET)
 
     // Fetch charges when dialog opens
     useEffect(() => {
         if (open && booking) {
-            setCollectedAmount('')
-            setCollectedMethod(booking.paymentMethod || booking.payment_method || booking.payment?.method || 'cash')
+            setPaymentRows(NO_PAYMENT_YET())
             setLoading(true)
             setLoadFailed(false)
             const bookingId = booking.remoteId || booking.id || booking._id
@@ -234,12 +231,11 @@ export function CheckOutDialog({
                 </div>
 
                 {!loading && (
-                    <CheckOutPaymentFields
-                        balanceDue={remainingBalance}
-                        amount={collectedAmount}
-                        method={collectedMethod}
-                        onAmountChange={setCollectedAmount}
-                        onMethodChange={setCollectedMethod}
+                    <PaymentRows
+                        mode="desk"
+                        rows={paymentRows}
+                        onChange={setPaymentRows}
+                        due={remainingBalance}
                         currency={currency}
                         disabled={processing}
                     />
@@ -250,8 +246,8 @@ export function CheckOutDialog({
                         Cancel
                     </Button>
                     <Button
-                        onClick={() => onConfirm(buildCheckOutPayment(remainingBalance, collectedAmount, collectedMethod))}
-                        disabled={processing || loading || loadFailed}
+                        onClick={() => onConfirm(deskPayment(paymentRows, remainingBalance))}
+                        disabled={processing || loading || loadFailed || !!paymentProblem('desk', paymentRows, remainingBalance)}
                     >
                         {processing ? 'Processing...' : 'Confirm Check-Out'}
                     </Button>

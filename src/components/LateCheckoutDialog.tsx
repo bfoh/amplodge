@@ -1,3 +1,4 @@
+import { PaymentMethodPicker } from '@/components/PaymentRows'
 import { useEffect, useRef, useState } from 'react'
 import { Clock, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -10,7 +11,7 @@ import { db } from '@/lib/db'
 import { useCurrency } from '@/hooks/use-currency'
 import { promptUpdateCards, subscribeLatePrompt, type StayCardsRequest } from '@/services/key-card-prompt'
 import { CHECK_OUT_TIME, LATE_CHECK_OUT_TIMES, hotelDay, hotelTime, stayKeyEnd } from '@/services/key-cards'
-import { CHARGE_METHODS, STAY_RULES_MIGRATION, hasStayRules, setLateCheckOut, type ChargeMethod } from '@/services/key-card-stay'
+import { STAY_RULES_MIGRATION, hasStayRules, setLateCheckOut, type ChargeMethod } from '@/services/key-card-stay'
 
 interface Stay {
   status: string
@@ -33,7 +34,7 @@ export function LateCheckoutDialog() {
   const [failed, setFailed] = useState<string | null>(null)
   const [time, setTime] = useState('14:00')
   const [charge, setCharge] = useState('')
-  const [method, setMethod] = useState<ChargeMethod>('pay_later')
+  const [method, setMethod] = useState<ChargeMethod | ''>('')
   const [saving, setSaving] = useState(false)
   const closed = useRef<(() => void) | null>(null)
 
@@ -45,7 +46,7 @@ export function LateCheckoutDialog() {
       setStay(null)
       setFailed(null)
       setCharge('')
-      setMethod('pay_later')
+      setMethod('')
       void load(req)
     })
     return () => subscribeLatePrompt(null)
@@ -86,7 +87,7 @@ export function LateCheckoutDialog() {
     if (!request || !stay || !validCharge) return
     setSaving(true)
     try {
-      await setLateCheckOut({ bookingId: request.bookingId, time: to, charge: to ? amount : 0, method })
+      await setLateCheckOut({ bookingId: request.bookingId, time: to, charge: to ? amount : 0, method: method || undefined })
       toast.success(to ? `Late check-out at ${to}${amount > 0 ? ', charge added' : ''}` : `Check-out is back to ${CHECK_OUT_TIME}`)
       setSaving(false)
       const req = request
@@ -141,12 +142,7 @@ export function LateCheckoutDialog() {
                 <div className="flex flex-wrap gap-2">
                   <Input id="late-charge" className="w-32" inputMode="decimal" placeholder="None" value={charge} onChange={(e) => setCharge(e.target.value)} />
                   {amount > 0 && (
-                    <Select value={method} onValueChange={(v) => setMethod(v as ChargeMethod)}>
-                      <SelectTrigger className="w-48" aria-label="How the charge is paid"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {CHARGE_METHODS.map((m) => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
+                    <PaymentMethodPicker value={method} onChange={(v) => setMethod(v as ChargeMethod)} unpaid={{ value: 'pay_later', label: 'On the bill' }} disabled={saving} />
                   )}
                 </div>
                 {!validCharge && <p className="text-xs text-red-700">Enter an amount, such as 50, or leave it empty.</p>}
@@ -160,7 +156,7 @@ export function LateCheckoutDialog() {
           )}
           <Button variant="outline" disabled={saving} onClick={close}>Cancel</Button>
           {stay?.ready && stay.status === 'checked-in' && (
-            <Button disabled={saving || !validCharge} onClick={() => void save(time)}>
+            <Button disabled={saving || !validCharge || (amount > 0 && !method)} onClick={() => void save(time)}>
               {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Save
             </Button>
           )}

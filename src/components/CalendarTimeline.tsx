@@ -339,6 +339,7 @@ export function CalendarTimeline({
             stage: 'checkout',
             amount: payment.amount,
             method: payment.method,
+            splits: payment.splits,
             staffId: user?.id || '',
             staffName: user?.user_metadata?.full_name || user?.email || 'Staff',
           })

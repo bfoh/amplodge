@@ -12,7 +12,7 @@ import { bookingChargesService } from '@/services/booking-charges-service'
 import { standaloneSalesService } from '@/services/standalone-sales-service'
 import { stayExtensionService } from '@/services/stay-extension-service'
 import { outstandingBalance } from '@/services/booking-payment-service'
-import { buildCheckOutPayment } from '@/components/CheckOutPaymentFields'
+import { deskPayment, paymentProblem, type PaymentRow } from '@/lib/payment-rows'
 import { appendPaymentEvent, buildBookingPaymentEvent } from '@/lib/payment-events'
 import { chargesOwed } from '@/lib/charge-payments'
 import { calculateCompanyPeriodRevenue, fetchBookingsForStaffWeek, loadRevenueData, uncollectedBalances } from '@/services/revenue-service'
@@ -36,11 +36,25 @@ let failures = 0
 const fail = (label: string, got: any, want: any) => { failures++; console.log(`FAIL  ${label}  got ${JSON.stringify(got)} want ${JSON.stringify(want)}`) }
 const tidy = (o: Record<string, number>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, r2(v)]).filter(([, v]) => v !== 0).sort() as any)
 
+/** What staff tap at the desk: one method, two that add up, a short payment, too much, or nothing. */
+function tapped(due: number): PaymentRow[] {
+  const [one, two] = rnd() < 0.5 ? ['cash', 'mobile_money'] : ['card', 'cash']
+  const kind = rnd()
+  if (kind < 0.35) return [{ method: one }]
+  if (kind < 0.6 && due > 1) return [{ method: one, amount: money(due - 0.5) }, { method: two }]
+  if (kind < 0.75) return [{ method: one, amount: Math.min(due, money(due)) }]
+  if (kind < 0.85) return [{ method: one, amount: r2(due + 7.77) }]
+  return [{ method: 'not_paid' }]
+}
+
 async function week(run: number) {
   __reset()
   for (const p of people) await db.staff.create({ id: p.row, userId: p.id, name: p.user_metadata.full_name, email: p.email, role: 'staff' })
   const hands: Record<string, Record<string, number>> = Object.fromEntries(people.map((p) => [p.id, {}]))
   const take = (p: any, method: string, amount: number) => { hands[p.id][method] = r2((hands[p.id][method] || 0) + amount) }
+  const hand = (p: any, paid: { amount: number; method: string; splits?: any[] }) => {
+    for (const x of paid.splits || [paid]) if (x.amount > 0) take(p, x.method, x.amount)
+  }
   const act = (p: any) => { (globalThis as any).__TEST_USER__ = p; return p }
   let owed = 0
 
@@ -67,10 +81,11 @@ async function week(run: number) {
 
     const clerk = act(pick(people))
     const left = r2(price - deposit)
-    const atCheckIn = rnd() < 0.4 ? 0 : rnd() < 0.6 ? left : Math.min(left, money(left))
-    const inMethod = pick([...METHODS])
-    await useCheckIn().checkIn({ booking: b, room: roomRow, guest, paymentMethod: inMethod, checkInAmount: atCheckIn, user: clerk } as any)
-    take(clerk, inMethod, atCheckIn)
+    const inRows = tapped(left)
+    if (paymentProblem('desk', inRows, left)) fail(`week ${run}: check-in rows`, paymentProblem('desk', inRows, left), null)
+    const atCheckIn = deskPayment(inRows, left)
+    await useCheckIn().checkIn({ booking: b, room: roomRow, guest, paymentMethod: atCheckIn.method, paymentSplits: atCheckIn.splits, checkInAmount: atCheckIn.amount, user: clerk } as any)
+    hand(clerk, atCheckIn)
 
     for (let k = Math.floor(rnd() * 4); k > 0; k--) {
       const seller = act(pick(people)), method = pick([...METHODS, 'pay_later'] as string[])
@@ -97,12 +112,9 @@ async function week(run: number) {
       const leaver = act(pick(people))
       b = await db.bookings.get(b.id)
       const balance = outstandingBalance(b, chargesOwed(await bookingChargesService.getChargesForBooking(b.id)))
-      const method = pick([...METHODS, 'not_paid'] as string[])
-      // Left as filled in, short, or typed too high (only the balance is kept).
-      const typed = pick(['', String(money(balance || 1)), String(r2(balance + 7.77))])
-      const payment = buildCheckOutPayment(balance, typed, method)
+      const payment = deskPayment(tapped(balance), balance)
       await useCheckOut().checkOut({ booking: b, room: roomRow, guest, user: leaver, payment } as any)
-      if (payment.amount > 0) take(leaver, method, payment.amount)
+      hand(leaver, payment)
       owed = r2(owed + balance - payment.amount)
     }
   }
@@ -125,7 +137,7 @@ async function week(run: number) {
   if (open !== owed) fail(`week ${run}: not collected`, open, owed)
 }
 
-const WEEKS = 60
+const WEEKS = 200
 for (let run = 1; run <= WEEKS; run++) {
   try { await week(run) } catch (e: any) { fail(`week ${run} threw`, e?.stack?.slice(0, 300), '') }
 }

@@ -1,3 +1,6 @@
+import { toCents } from '@/lib/money'
+import { mainMethod, NO_PAYMENT_YET, resolveRows, type PaymentRow } from '@/lib/payment-rows'
+import { BookingPaymentFields, bookingPaymentProblem, type BookingPaymentType } from '@/components/PaymentRows'
 import { BrandLoader } from '@/components/BrandLoader'
 import { RoomPicker, type PickerRoom } from '@/components/RoomPicker'
 import { useEffect, useState, useMemo, useRef } from 'react'
@@ -134,9 +137,9 @@ export function BookingsPage() {
     totalPrice: 0,
     notes: '',
     paymentMethod: 'Not paid',
-    paymentType: 'full' as 'full' | 'part' | 'later',
+    paymentType: '' as BookingPaymentType,
     amountPaid: 0,
-    paymentSplits: [{ method: 'cash', amount: 0 }]
+    paymentSplits: NO_PAYMENT_YET()
   })
 
   const activeStatuses = new Set(['reserved', 'confirmed', 'checked-in'])
@@ -391,15 +394,12 @@ export function BookingsPage() {
       const roomTypeName = selectedRoomType?.name || ''
       console.log('[BookingsPage] Room type:', roomTypeName, 'from roomTypeId:', selectedProperty.roomTypeId)
 
-      const primaryPaymentMethod = formData.paymentType === 'later'
-        ? 'Not paid'
-        : formData.paymentSplits.reduce((prev, current) => (Number(current.amount) || 0) > (Number(prev.amount) || 0) ? current : prev, formData.paymentSplits[0]).method
-      
-      const splitsPaidTotal = formData.paymentSplits.reduce((sum, split) => sum + (Number(split.amount) || 0), 0)
-      
-      const paymentSplitsData = formData.paymentType !== 'later' && formData.paymentSplits.filter(s => (Number(s.amount) || 0) > 0).length > 1
-        ? formData.paymentSplits.filter(s => (Number(s.amount) || 0) > 0).map(s => ({ method: s.method, amount: Number(s.amount) || 0 }))
-        : undefined
+      const paidRows = formData.paymentType === 'full' || formData.paymentType === 'part'
+        ? resolveRows(formData.paymentType, formData.paymentSplits, formData.totalPrice).filter(r => r.amount > 0)
+        : []
+      const primaryPaymentMethod = mainMethod(paidRows) || 'Not paid'
+      const splitsPaidTotal = toCents(paidRows.reduce((sum, r) => sum + r.amount, 0))
+      const paymentSplitsData = paidRows.length > 1 ? paidRows : undefined
 
       const bookingPayload: any = {
         guest: {
@@ -444,14 +444,12 @@ export function BookingsPage() {
       // method used at booking time survives check-in and drives the payment
       // labels on the Reservations and revenue pages.
       const bookingEvent = buildBookingPaymentEvent({
-        paymentType: formData.paymentType === 'later' ? 'pending' : formData.paymentType,
+        paymentType: formData.paymentType === 'full' || formData.paymentType === 'part' ? formData.paymentType : 'pending',
         amount: bookingPayload.amountPaid,
         staffId: createdBy || '',
         staffName: bookingPayload.createdByName || 'Staff',
         method: primaryPaymentMethod,
-        splits: formData.paymentSplits
-          .filter(s => (Number(s.amount) || 0) > 0)
-          .map(s => ({ method: s.method, amount: Number(s.amount) || 0 })),
+        splits: paidRows,
       })
       if (bookingEvent) {
         bookingPayload.specialRequests = appendPaymentEvent('', bookingEvent)
@@ -724,7 +722,7 @@ export function BookingsPage() {
       const existingBookingEvent = existingEvents.find(e => e.stage === 'booking')
 
       let derivedAmountPaid = 0
-      let derivedSplits: Array<{ method: string; amount: number }> = [{ method: 'cash', amount: 0 }]
+      let derivedSplits: PaymentRow[] = NO_PAYMENT_YET()
       let derivedPaymentStatus: 'full' | 'part' | 'pending' = 'pending'
 
       if (existingBookingEvent) {
@@ -746,7 +744,7 @@ export function BookingsPage() {
             derivedAmountPaid = Number(pd.amountPaid) || 0
             derivedPaymentStatus = pd.paymentStatus || 'pending'
             if (derivedAmountPaid > 0) {
-              derivedSplits = [{ method: (booking.paymentMethod || 'cash').toLowerCase(), amount: derivedAmountPaid }]
+              derivedSplits = [{ method: (booking.paymentMethod || '').toLowerCase(), amount: derivedAmountPaid }]
             }
           } catch { /* keep pending/0 defaults */ }
         }
@@ -781,7 +779,7 @@ export function BookingsPage() {
         children: 0,
         totalPrice: booking.totalPrice,
         notes: cleanNotes,
-        paymentMethod: booking.paymentMethod || 'cash',
+        paymentMethod: booking.paymentMethod || '',
         paymentType,
         amountPaid: derivedAmountPaid,
         paymentSplits: derivedSplits,
@@ -806,9 +804,9 @@ export function BookingsPage() {
       totalPrice: 0,
       notes: '',
       paymentMethod: 'Not paid',
-      paymentType: 'full',
+      paymentType: '',
       amountPaid: 0,
-      paymentSplits: [{ method: 'cash', amount: 0 }]
+      paymentSplits: NO_PAYMENT_YET()
     })
   }
 
@@ -1103,120 +1101,13 @@ export function BookingsPage() {
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <Label>Payment Type</Label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {[
-                      { value: 'full', label: '💵 Full', color: 'bg-green-50 border-green-300 text-green-800' },
-                      { value: 'part', label: '💰 Part', color: 'bg-amber-50 border-amber-300 text-amber-800' },
-                      { value: 'later', label: '⏳ Later', color: 'bg-gray-50 border-gray-300 text-gray-700' }
-                    ].map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={`px-2 py-2.5 rounded-lg border-2 text-xs sm:text-sm font-medium transition-all ${formData.paymentType === opt.value
-                            ? `${opt.color} ring-2 ring-offset-1 ring-primary/30`
-                            : 'bg-white border-gray-200 text-gray-500 hover:border-gray-300'
-                          }`}
-                        onClick={() => {
-                          let newSplits = [...formData.paymentSplits]
-                          if (opt.value === 'full') {
-                            newSplits = [{ method: formData.paymentSplits[0]?.method === 'not_paid' ? 'cash' : (formData.paymentSplits[0]?.method || 'cash'), amount: formData.totalPrice }]
-                          } else if (opt.value === 'part') {
-                            newSplits = [{ method: 'cash', amount: 0 }]
-                          } else {
-                            newSplits = [{ method: 'cash', amount: 0 }]
-                          }
-                          setFormData({ ...formData, paymentType: opt.value as any, paymentSplits: newSplits })
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Split Payment Rows */}
-                {formData.paymentType !== 'later' && (
-                  <div className="space-y-2 pt-1">
-                    <Label className="block text-sm font-medium">
-                      {formData.paymentType === 'full' ? 'Payment Method' : 'Payment Method(s) & Amounts'}
-                    </Label>
-                    {formData.paymentSplits.map((split, i) => (
-                      <div key={i} className="flex items-center gap-2">
-                        <Select value={split.method} onValueChange={v => setFormData(prev => ({ ...prev, paymentSplits: prev.paymentSplits.map((s, j) => j === i ? { ...s, method: v } : s) }))}>
-                          <SelectTrigger className="w-32 sm:w-44 shrink-0 h-10">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="cash">💵 Cash</SelectItem>
-                            <SelectItem value="mobile_money">📱 Mobile Money</SelectItem>
-                            <SelectItem value="card">💳 Card</SelectItem>
-                          </SelectContent>
-                        </Select>
-                        <div className="relative flex-1">
-                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-sm">
-                            {getCurrencySymbol(currency)}
-                          </span>
-                          <Input
-                            type="number"
-                            min="0"
-                            step="1"
-                            value={split.amount || ''}
-                            onChange={e => {
-                              const val = parseFloat(e.target.value) || 0
-                              setFormData(prev => ({ ...prev, paymentSplits: prev.paymentSplits.map((s, j) => j === i ? { ...s, amount: val } : s) }))
-                            }}
-                            className="pl-8 h-10"
-                          />
-                        </div>
-                        {formData.paymentSplits.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => setFormData(prev => ({ ...prev, paymentSplits: prev.paymentSplits.filter((_, j) => j !== i) }))}
-                            className="text-destructive hover:text-destructive/80 p-1 rounded hover:bg-destructive/10 transition-colors shrink-0"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                    {/* Running total for multi-splits */}
-                    {formData.paymentSplits.length > 1 && (() => {
-                      const splitTotal = formData.paymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-                      const diff = (formData.paymentType === 'full' ? formData.totalPrice : 0) - splitTotal
-                      return (
-                        <div className="flex justify-between text-xs px-1">
-                          <span className="text-muted-foreground">Splits total</span>
-                          <span className={diff === 0 || formData.paymentType === 'part' ? 'text-emerald-600 font-semibold' : 'text-amber-600 font-semibold'}>
-                            {formatCurrencySync(splitTotal, currency)}
-                            {formData.paymentType === 'full' && diff > 0 && ` · ${formatCurrencySync(diff, currency)} short`}
-                            {formData.paymentType === 'full' && diff < 0 && ` · ${formatCurrencySync(Math.abs(diff), currency)} over`}
-                            {(formData.paymentType === 'part' || diff === 0) && ' ✓'}
-                          </span>
-                        </div>
-                      )
-                    })()}
-                    <button
-                      type="button"
-                      onClick={() => setFormData(prev => ({ ...prev, paymentSplits: [...prev.paymentSplits, { method: 'cash', amount: 0 }] }))}
-                      className="flex items-center gap-1.5 text-xs text-primary hover:underline mt-2"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Add another payment method
-                    </button>
-                    
-                    {/* Remaining balance for part payment */}
-                    {formData.paymentType === 'part' && formData.totalPrice > 0 && (
-                      <div className="flex items-center justify-between text-sm p-2 bg-amber-50 border border-amber-200 rounded-md mt-2">
-                        <span className="text-amber-800">Remaining Balance:</span>
-                        <span className="font-bold text-red-600">
-                          {formatCurrencySync(Math.max(0, formData.totalPrice - formData.paymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)), currency)}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                )}
+                <BookingPaymentFields
+                  type={formData.paymentType}
+                  rows={formData.paymentSplits}
+                  due={formData.totalPrice}
+                  currency={currency}
+                  onChange={(paymentType, paymentSplits) => setFormData(prev => ({ ...prev, paymentType, paymentSplits }))}
+                />
 
                 <div className="space-y-2">
                   <Label htmlFor="notes">Notes</Label>

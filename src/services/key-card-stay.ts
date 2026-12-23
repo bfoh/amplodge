@@ -66,12 +66,6 @@ export async function saveKeyCardSettings(id: string, fee: number | null, mornin
 // ─── Money ───────────────────────────────────────────────────────────────────
 
 export type ChargeMethod = 'cash' | 'mobile_money' | 'card' | 'pay_later'
-export const CHARGE_METHODS: Array<{ value: ChargeMethod; label: string }> = [
-  { value: 'cash', label: 'Cash' },
-  { value: 'mobile_money', label: 'Mobile Money' },
-  { value: 'card', label: 'Card' },
-  { value: 'pay_later', label: 'Pay later (on the bill)' },
-]
 
 /** Adds the card fee to the booking, for each card the guest kept or lost. */
 export async function chargeCardFee(opts: { bookingId: string; fee: number; cards: number; why: 'kept' | 'lost'; method: ChargeMethod }): Promise<void> {
@@ -102,7 +96,7 @@ export async function setLateCheckOut(opts: { bookingId: string; time: string | 
       category: 'room_extension',
       quantity: 1,
       unitPrice: Math.round(opts.charge * 100) / 100,
-      paymentMethod: opts.method ?? 'cash',
+      paymentMethod: opts.method ?? 'pay_later',
     })
   }
 }

@@ -1,3 +1,5 @@
+import { deskPayment, NO_PAYMENT_YET, paymentProblem, type DeskPayment, type PaymentRow } from '@/lib/payment-rows'
+import { PaymentRows } from '@/components/PaymentRows'
 import { chargesOwed, chargesPaid } from '@/lib/charge-payments'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useEffect, useMemo, useState, useTransition, useRef } from 'react'
@@ -36,7 +38,6 @@ import { LogIn, LogOut, CheckCircle2 } from 'lucide-react'
 import { calculateNights } from '@/lib/display'
 import { CheckInDialog } from '@/components/dialogs/CheckInDialog'
 import { useCheckOut } from '@/hooks/use-check-out'
-import { CheckOutPaymentFields, buildCheckOutPayment, type CheckOutPayment } from '@/components/CheckOutPaymentFields'
 import { outstandingBalance, effectiveRoomPrice, roomPriceAfterDiscount } from '@/services/booking-payment-service'
 import { ClockStatusWarning } from '@/components/ClockStatusWarning'
 import { GuestChargesDialog } from '@/components/dialogs/GuestChargesDialog'
@@ -245,8 +246,7 @@ export function ReservationsPage() {
   const [checkoutCharges, setCheckoutCharges] = useState<BookingCharge[]>([])
   const [checkoutLoading, setCheckoutLoading] = useState(false)
   // Money taken at the desk as the guest leaves — recorded against the booking.
-  const [checkoutAmount, setCheckoutAmount] = useState<string>('')
-  const [checkoutMethod, setCheckoutMethod] = useState<string>('cash')
+  const [checkoutRows, setCheckoutRows] = useState<PaymentRow[]>(NO_PAYMENT_YET)
 
   // All booking charges for displaying totals
   const [allCharges, setAllCharges] = useState<BookingCharge[]>([])
@@ -259,12 +259,13 @@ export function ReservationsPage() {
     return unsub
   }, [navigate])
 
+  const checkoutDue = checkoutBooking ? outstandingBalance(checkoutBooking, chargesOwed(checkoutCharges)) : 0
+
   // Fetch charges when checkout dialog opens
   useEffect(() => {
     setCheckoutBooking(null)
     if (checkOutDialog) {
-      setCheckoutAmount('')
-      setCheckoutMethod((checkOutDialog as any).paymentMethod || (checkOutDialog as any).payment_method || 'cash')
+      setCheckoutRows(NO_PAYMENT_YET())
       setCheckoutLoading(true)
       // The list row carries no notes, and that is where payments and group
       // discounts are kept: read the stored booking before showing a balance.
@@ -854,7 +855,7 @@ export function ReservationsPage() {
     }
   }
   // Check-out handler
-  const handleCheckOut = async (booking: Booking, payment?: CheckOutPayment) => {
+  const handleCheckOut = async (booking: Booking, payment?: DeskPayment) => {
     setProcessing(true)
     setCheckOutDialog(null) // Close dialog immediately
     try {
@@ -1102,12 +1103,11 @@ export function ReservationsPage() {
                     <span className="font-bold text-amber-600">{formatCurrencySync(balanceDue, currency)}</span>
                   </div>
                 )}
-                <CheckOutPaymentFields
-                  balanceDue={balanceDue}
-                  amount={checkoutAmount}
-                  method={checkoutMethod}
-                  onAmountChange={setCheckoutAmount}
-                  onMethodChange={setCheckoutMethod}
+                <PaymentRows
+                  mode="desk"
+                  rows={checkoutRows}
+                  onChange={setCheckoutRows}
+                  due={balanceDue}
                   currency={currency}
                   disabled={processing}
                 />
@@ -1122,13 +1122,9 @@ export function ReservationsPage() {
             <Button
               onClick={() => handleCheckOut(
                 checkOutDialog!,
-                buildCheckOutPayment(
-                  outstandingBalance(checkoutBooking, chargesOwed(checkoutCharges)),
-                  checkoutAmount,
-                  checkoutMethod
-                )
+                deskPayment(checkoutRows, checkoutDue)
               )}
-              disabled={processing || checkoutLoading || !checkoutBooking}
+              disabled={processing || checkoutLoading || !checkoutBooking || !!paymentProblem('desk', checkoutRows, checkoutDue)}
             >
               {processing ? 'Processing...' : 'Confirm Check-Out'}
             </Button>

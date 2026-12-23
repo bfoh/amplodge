@@ -1,3 +1,6 @@
+import { toCents } from '@/lib/money'
+import { deskPayment, mainMethod, NO_PAYMENT_YET, paymentProblem, resolveRows, type DeskPayment, type PaymentRow } from '@/lib/payment-rows'
+import { BookingPaymentFields, bookingPaymentProblem, PaymentRows, type BookingPaymentType } from '@/components/PaymentRows'
 import { chargesOwed } from '@/lib/charge-payments'
 import { useState, useMemo, useEffect } from 'react'
 import { db, auth } from '@/lib/db'
@@ -52,7 +55,6 @@ import {
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { CheckInDialog } from '@/components/dialogs/CheckInDialog'
-import { CheckOutPaymentFields, buildCheckOutPayment, type CheckOutPayment } from '@/components/CheckOutPaymentFields'
 import { bookingChargesService } from '@/services/booking-charges-service'
 import { recordBookingPayment, outstandingBalance, amountPaidOf, effectiveRoomPrice } from '@/services/booking-payment-service'
 
@@ -257,10 +259,8 @@ export function GroupManageDialog({
     const [newCheckIn, setNewCheckIn] = useState('')
     const [newCheckOut, setNewCheckOut] = useState('')
     const [addingMember, setAddingMember] = useState(false)
-    const [newPaymentType, setNewPaymentType] = useState<'full' | 'part' | 'pending'>('pending')
-    const [newPaymentSplits, setNewPaymentSplits] = useState<Array<{ method: string; amount: number }>>(
-        [{ method: 'cash', amount: 0 }]
-    )
+    const [newPaymentType, setNewPaymentType] = useState<BookingPaymentType>('')
+    const [newPaymentSplits, setNewPaymentSplits] = useState<PaymentRow[]>(NO_PAYMENT_YET)
 
     useEffect(() => {
         if (groupDates && !newCheckIn && !newCheckOut) {
@@ -328,6 +328,12 @@ export function GroupManageDialog({
             return
         }
 
+        const paymentIssue = bookingPaymentProblem(newPaymentType, newPaymentSplits, getSelectedRoomPrice())
+        if (paymentIssue) {
+            toast.error(paymentIssue)
+            return
+        }
+
         setAddingMember(true)
         try {
             const property = properties.find((p: any) => p.id === selectedRoomId)
@@ -335,24 +341,18 @@ export function GroupManageDialog({
             const roomType = roomTypes.find((rt: any) => rt.id === property.propertyTypeId)
 
             const roomAmount = getRoomPricePerNight(property) * newMemberNights
-            const splitsPaidTotal = newPaymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-            const validSplits = newPaymentSplits.filter(s => s.amount > 0)
-            const primaryMethod: any = newPaymentType === 'pending'
-                ? 'not_paid'
-                : validSplits.length > 0
-                    ? validSplits.reduce((a, b) => b.amount > a.amount ? b : a, validSplits[0]).method
-                    : 'cash'
-            const paymentSplitsData = newPaymentType !== 'pending' && validSplits.length > 1
-                ? validSplits.map(s => ({ method: s.method, amount: s.amount }))
-                : undefined
-            const amountPaid = newPaymentType === 'full' ? roomAmount : newPaymentType === 'part' ? splitsPaidTotal : 0
+            const paymentStatus: 'full' | 'part' | 'pending' = newPaymentType === 'full' || newPaymentType === 'part' ? newPaymentType : 'pending'
+            const paidRows = paymentStatus === 'pending' ? [] : resolveRows(paymentStatus, newPaymentSplits, roomAmount).filter(r => r.amount > 0)
+            const primaryMethod: any = mainMethod(paidRows) || 'not_paid'
+            const paymentSplitsData = paidRows.length > 1 ? paidRows : undefined
+            const amountPaid = toCents(paidRows.reduce((sum, r) => sum + r.amount, 0))
 
             const staffName = currentUser?.user_metadata?.full_name || currentUser?.email || 'Staff'
             const staffId = currentUser?.id || ''
 
             const { buildBookingPaymentEvent, appendPaymentEvent } = await import('@/lib/payment-events')
             const paymentEvent = buildBookingPaymentEvent({
-                paymentType: newPaymentType,
+                paymentType: paymentStatus,
                 amount: amountPaid,
                 staffId,
                 staffName,
@@ -377,15 +377,15 @@ export function GroupManageDialog({
                 source: 'reception' as const,
                 payment: {
                     method: primaryMethod,
-                    status: (newPaymentType === 'full' ? 'completed' : 'pending') as 'pending' | 'completed',
+                    status: (paymentStatus === 'full' ? 'completed' : 'pending') as 'pending' | 'completed',
                     amount: amountPaid,
                     reference: `PAY-${Date.now()}`,
-                    paidAt: newPaymentType !== 'pending' ? new Date().toISOString() : undefined
+                    paidAt: paymentStatus !== 'pending' ? new Date().toISOString() : undefined
                 },
                 paymentMethod: primaryMethod,
                 paymentSplits: paymentSplitsData,
                 amountPaid,
-                paymentStatus: newPaymentType,
+                paymentStatus,
                 specialRequests,
                 notes: ''
             }
@@ -416,8 +416,8 @@ export function GroupManageDialog({
             setNewGuestName('')
             setNewGuestEmail('')
             setNewGuestPhone('')
-            setNewPaymentType('pending')
-            setNewPaymentSplits([{ method: 'cash', amount: 0 }])
+            setNewPaymentType('')
+            setNewPaymentSplits(NO_PAYMENT_YET())
             if (groupDates) {
                 setNewCheckIn(safeToISODate(groupDates.checkIn))
                 setNewCheckOut(safeToISODate(groupDates.checkOut))
@@ -489,7 +489,7 @@ export function GroupManageDialog({
     // Checking a room out takes the balance owed on it, so it is confirmed
     // through the same payment capture every other check-out surface uses.
     const [checkOutMember, setCheckOutMember] = useState<GroupMember | null>(null)
-    const [checkOutAmount, setCheckOutAmount] = useState<string>('')
+    const [checkOutRows, setCheckOutRows] = useState<PaymentRow[]>(NO_PAYMENT_YET)
     /** Extras on that room; null until they are read, so no balance is shown short of them. */
     const [checkOutCharges, setCheckOutCharges] = useState<number | null>(null)
     useEffect(() => {
@@ -501,9 +501,8 @@ export function GroupManageDialog({
             .catch(() => toast.error('Could not load the bill. Close this window and try again.'))
         return () => { current = false }
     }, [checkOutMember])
-    const [checkOutMethod, setCheckOutMethod] = useState<string>('cash')
 
-    const handleCheckOut = async (member: GroupMember, payment?: CheckOutPayment) => {
+    const handleCheckOut = async (member: GroupMember, payment?: DeskPayment) => {
         setCheckingOutId(member.id)
         try {
             const staffName = currentUser?.user_metadata?.full_name || currentUser?.email || 'Staff'
@@ -518,6 +517,7 @@ export function GroupManageDialog({
                         stage: 'checkout',
                         amount: payment.amount,
                         method: payment.method,
+                        splits: payment.splits,
                         staffId: currentUser?.id || '',
                         staffName,
                     })
@@ -932,120 +932,14 @@ export function GroupManageDialog({
 
                                             {/* Payment Section */}
                                             <div className="border rounded-lg p-3 space-y-3 bg-background">
-                                                <Label className="text-sm font-medium">Payment Status</Label>
-                                                <div className="grid grid-cols-3 gap-2">
-                                                    {(
-                                                        [
-                                                            { key: 'full', label: 'Full', sub: 'Paid in full', color: 'text-green-700 bg-green-50 border-green-300' },
-                                                            { key: 'part', label: 'Part', sub: 'Partial amount', color: 'text-amber-700 bg-amber-50 border-amber-300' },
-                                                            { key: 'pending', label: 'Later', sub: 'No payment yet', color: 'text-gray-600 bg-gray-50 border-gray-200' },
-                                                        ] as const
-                                                    ).map(opt => (
-                                                        <button
-                                                            key={opt.key}
-                                                            type="button"
-                                                            onClick={() => {
-                                                                setNewPaymentType(opt.key)
-                                                                if (opt.key === 'full') {
-                                                                    setNewPaymentSplits([{ method: 'cash', amount: getSelectedRoomPrice() }])
-                                                                } else if (opt.key === 'pending') {
-                                                                    setNewPaymentSplits([{ method: 'cash', amount: 0 }])
-                                                                }
-                                                            }}
-                                                            className={cn(
-                                                                'rounded-lg border-2 p-2 text-center transition-all',
-                                                                newPaymentType === opt.key
-                                                                    ? `${opt.color} border-current font-semibold`
-                                                                    : 'border-transparent bg-muted/40 text-muted-foreground hover:bg-muted'
-                                                            )}
-                                                        >
-                                                            <div className="text-xs font-medium">{opt.label}</div>
-                                                            <div className="text-[10px] opacity-70 hidden sm:block">{opt.sub}</div>
-                                                        </button>
-                                                    ))}
-                                                </div>
-
-                                                {newPaymentType !== 'pending' && (
-                                                    <div className="space-y-2">
-                                                        {newPaymentSplits.map((split, idx) => (
-                                                            <div key={idx} className="flex items-center gap-2">
-                                                                <Select
-                                                                    value={split.method}
-                                                                    onValueChange={(val) => {
-                                                                        const updated = [...newPaymentSplits]
-                                                                        updated[idx] = { ...updated[idx], method: val }
-                                                                        setNewPaymentSplits(updated)
-                                                                    }}
-                                                                >
-                                                                    <SelectTrigger className="w-36 shrink-0">
-                                                                        <SelectValue />
-                                                                    </SelectTrigger>
-                                                                    <SelectContent>
-                                                                        <SelectItem value="cash">💵 Cash</SelectItem>
-                                                                        <SelectItem value="mobile_money">📱 Mobile Money</SelectItem>
-                                                                        <SelectItem value="card">💳 Card</SelectItem>
-                                                                    </SelectContent>
-                                                                </Select>
-                                                                <div className="relative flex-1">
-                                                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-sm">
-                                                                        {getCurrencySymbol(currency)}
-                                                                    </span>
-                                                                    <Input
-                                                                        type="number"
-                                                                        min={0}
-                                                                        className="pl-8"
-                                                                        value={split.amount || ''}
-                                                                        onChange={(e) => {
-                                                                            const updated = [...newPaymentSplits]
-                                                                            updated[idx] = { ...updated[idx], amount: Number(e.target.value) || 0 }
-                                                                            setNewPaymentSplits(updated)
-                                                                        }}
-                                                                        placeholder="Amount"
-                                                                    />
-                                                                </div>
-                                                                {newPaymentSplits.length > 1 && (
-                                                                    <Button
-                                                                        type="button"
-                                                                        size="icon"
-                                                                        variant="ghost"
-                                                                        className="h-9 w-9 shrink-0 text-destructive"
-                                                                        onClick={() => setNewPaymentSplits(newPaymentSplits.filter((_, i) => i !== idx))}
-                                                                    >
-                                                                        <Minus className="w-4 h-4" />
-                                                                    </Button>
-                                                                )}
-                                                            </div>
-                                                        ))}
-                                                        <Button
-                                                            type="button"
-                                                            size="sm"
-                                                            variant="ghost"
-                                                            className="text-xs h-7"
-                                                            onClick={() => setNewPaymentSplits([...newPaymentSplits, { method: 'cash', amount: 0 }])}
-                                                        >
-                                                            <PlusCircle className="w-3 h-3 mr-1" />
-                                                            Add another payment method
-                                                        </Button>
-                                                        {(() => {
-                                                            const paid = newPaymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-                                                            const total = getSelectedRoomPrice()
-                                                            const balance = total - paid
-                                                            return (
-                                                                <div className="flex justify-between text-sm pt-1 border-t">
-                                                                    <span className="text-muted-foreground">
-                                                                        {newPaymentType === 'full' ? 'Amount Paid:' : 'Partial Payment:'}
-                                                                    </span>
-                                                                    <div className="text-right">
-                                                                        <span className="font-medium text-green-700">{formatCurrencySync(paid, currency)}</span>
-                                                                        {newPaymentType === 'part' && balance > 0 && (
-                                                                            <div className="text-xs text-amber-600">Balance: {formatCurrencySync(balance, currency)}</div>
-                                                                        )}
-                                                                    </div>
-                                                                </div>
-                                                            )
-                                                        })()}
-                                                    </div>
-                                                )}
+                                                <BookingPaymentFields
+                                                    type={newPaymentType}
+                                                    rows={newPaymentSplits}
+                                                    due={getSelectedRoomPrice()}
+                                                    currency={currency}
+                                                    disabled={addingMember}
+                                                    onChange={(type, rows) => { setNewPaymentType(type); setNewPaymentSplits(rows) }}
+                                                />
                                             </div>
 
                                             <div className="flex gap-2">
@@ -1129,8 +1023,7 @@ export function GroupManageDialog({
                                                                     variant="ghost"
                                                                     className="h-8 w-8 text-primary hover:bg-primary/10"
                                                                     onClick={() => {
-                                                                        setCheckOutAmount('')
-                                                                        setCheckOutMethod('cash')
+                                                                        setCheckOutRows(NO_PAYMENT_YET())
                                                                         setCheckOutMember(member)
                                                                     }}
                                                                     disabled={checkingOutId === member.id}
@@ -1225,12 +1118,11 @@ export function GroupManageDialog({
                                         <span className="font-bold text-amber-600">{formatCurrencySync(balanceDue, currency)}</span>
                                     </div>
                                 )}
-                                <CheckOutPaymentFields
-                                    balanceDue={balanceDue}
-                                    amount={checkOutAmount}
-                                    method={checkOutMethod}
-                                    onAmountChange={setCheckOutAmount}
-                                    onMethodChange={setCheckOutMethod}
+                                <PaymentRows
+                                    mode="desk"
+                                    rows={checkOutRows}
+                                    onChange={setCheckOutRows}
+                                    due={balanceDue}
                                     currency={currency}
                                     disabled={checkingOutId === checkOutMember.id}
                                 />
@@ -1242,9 +1134,9 @@ export function GroupManageDialog({
                                 <Button
                                     onClick={() => handleCheckOut(
                                         checkOutMember,
-                                        buildCheckOutPayment(balanceDue, checkOutAmount, checkOutMethod)
+                                        deskPayment(checkOutRows, balanceDue)
                                     )}
-                                    disabled={checkingOutId === checkOutMember.id || checkOutCharges === null}
+                                    disabled={checkingOutId === checkOutMember.id || checkOutCharges === null || !!paymentProblem('desk', checkOutRows, balanceDue)}
                                 >
                                     {checkingOutId === checkOutMember.id ? 'Checking out…' : 'Confirm Check-Out'}
                                 </Button>

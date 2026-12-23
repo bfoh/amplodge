@@ -1,3 +1,6 @@
+import { allocateByWeight } from '@/lib/money'
+import { mainMethod, NO_PAYMENT_YET, resolveRows, splitAcrossRooms, type PaymentRow } from '@/lib/payment-rows'
+import { BookingPaymentFields, bookingPaymentProblem, type BookingPaymentType } from '@/components/PaymentRows'
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams, useNavigate } from 'react-router-dom'
 import { db, auth } from '@/lib/db'
@@ -48,10 +51,8 @@ export function BookingPage() {
   // single-method selector can't represent "paid X via Momo now, Y via cash
   // at check-in," which previously meant that split was never recorded
   // anywhere and got silently overwritten at check-in.
-  const [receptionPaymentType, setReceptionPaymentType] = useState<'full' | 'part' | 'pending'>('pending')
-  const [receptionPaymentSplits, setReceptionPaymentSplits] = useState<Array<{ method: string; amount: number }>>(
-    [{ method: 'cash', amount: 0 }]
-  )
+  const [receptionPaymentType, setReceptionPaymentType] = useState<BookingPaymentType>('')
+  const [receptionPaymentSplits, setReceptionPaymentSplits] = useState<PaymentRow[]>(NO_PAYMENT_YET)
   const [loading, setLoading] = useState(false)
   // Synchronous double-click guard. State lags one render; ref flips on click.
   const submittingRef = useRef(false)
@@ -502,21 +503,14 @@ export function BookingPage() {
       // tools. Online self-service: the single-method selector maps to a
       // full/pending event (this page has no way for a guest to specify a
       // partial amount).
-      const receptionSplitsPaidTotal = receptionPaymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-      const receptionValidSplits = receptionPaymentSplits.filter(s => s.amount > 0)
-      const effectivePaymentType: 'full' | 'part' | 'pending' = isReceptionBooking
-        ? receptionPaymentType
-        : (paymentMethod === 'not_paid' ? 'pending' : 'full')
-      const primaryPaymentMethod: 'cash' | 'mobile_money' | 'card' | 'not_paid' = isReceptionBooking
-        ? (receptionPaymentType === 'pending'
-          ? 'not_paid'
-          : receptionValidSplits.length > 0
-            ? receptionValidSplits.reduce((a, b) => b.amount > a.amount ? b : a, receptionValidSplits[0]).method as 'cash' | 'mobile_money' | 'card'
-            : 'cash')
-        : paymentMethod
-      const paymentSplitsData = isReceptionBooking && receptionPaymentType !== 'pending' && receptionValidSplits.length > 1
-        ? receptionValidSplits.map(s => ({ method: s.method, amount: s.amount }))
-        : undefined
+      // A guest booking online says how they will pay when they arrive. Nothing
+      // has been paid yet, so nothing is recorded as paid.
+      const effectivePaymentType: 'full' | 'part' | 'pending' =
+        isReceptionBooking && (receptionPaymentType === 'full' || receptionPaymentType === 'part') ? receptionPaymentType : 'pending'
+      const paidRows = effectivePaymentType === 'pending' ? []
+        : resolveRows(effectivePaymentType, receptionPaymentSplits, cartTotal).filter(r => r.amount > 0)
+      const paidPerItem = allocateByWeight(cartItems.map(i => i.price), paidRows.reduce((sum, r) => sum + r.amount, 0))
+      const splitsPerItem = splitAcrossRooms(paidRows, paidPerItem)
 
       // Prepare booking data from cart items and assignments
       const assignedRoomIds = new Set<string>()
@@ -556,14 +550,11 @@ export function BookingPage() {
           email: billingContact.email
         }
 
-        // This room's share of whatever was actually paid, proportional to
-        // its price within the cart — same approach used by the staff
-        // booking tools for multi-room part payments.
-        const itemPaymentAmount = effectivePaymentType === 'full'
-          ? item.price
-          : effectivePaymentType === 'part' && cartTotal > 0
-            ? Math.round((item.price / cartTotal) * receptionSplitsPaidTotal * 100) / 100
-            : 0
+        // This room's exact share of what was paid, by its price in the cart.
+        const itemPaymentAmount = paidPerItem[itemIdx] ?? 0
+        const itemSplits = splitsPerItem[itemIdx] ?? []
+        const paymentSplitsData = itemSplits.length > 1 ? itemSplits : undefined
+        const primaryPaymentMethod = (mainMethod(itemSplits) || (isReceptionBooking ? 'not_paid' : paymentMethod)) as 'cash' | 'mobile_money' | 'card' | 'not_paid'
 
         const bookingEvent = buildBookingPaymentEvent({
           paymentType: effectivePaymentType,
@@ -1066,105 +1057,14 @@ export function BookingPage() {
                   </div>
 
                   {isReceptionBooking ? (
-                    <div className="space-y-4">
-                      <label className="block text-sm font-medium">Payment Status</label>
-                      <div className="grid grid-cols-3 gap-2">
-                        {(
-                          [
-                            { key: 'full', label: '💰 Full', sub: 'Paid in full', color: 'border-green-500 bg-green-50 text-green-700' },
-                            { key: 'part', label: '💸 Part', sub: 'Partial amount', color: 'border-amber-500 bg-amber-50 text-amber-700' },
-                            { key: 'pending', label: '⏳ Later', sub: 'No payment yet', color: 'border-red-500 bg-red-50 text-red-700' },
-                          ] as const
-                        ).map(opt => (
-                          <button
-                            key={opt.key}
-                            type="button"
-                            onClick={() => {
-                              setReceptionPaymentType(opt.key)
-                              if (opt.key === 'full') {
-                                setReceptionPaymentSplits(prev => [{ method: prev[0]?.method === 'not_paid' ? 'cash' : (prev[0]?.method || 'cash'), amount: cartTotal }])
-                              } else {
-                                setReceptionPaymentSplits([{ method: 'cash', amount: 0 }])
-                              }
-                            }}
-                            className={`p-2 sm:p-3 rounded-lg border-2 text-center transition-all ${receptionPaymentType === opt.key ? opt.color : 'border-gray-200 hover:border-gray-300'
-                              }`}
-                          >
-                            <div className="font-semibold text-xs sm:text-sm">{opt.label}</div>
-                            <div className="text-[10px] sm:text-xs text-muted-foreground mt-0.5 hidden sm:block">{opt.sub}</div>
-                          </button>
-                        ))}
-                      </div>
-
-                      {receptionPaymentType !== 'pending' && (
-                        <div className="space-y-2">
-                          <label className="block text-sm font-medium">
-                            {receptionPaymentType === 'full' ? 'Payment Method' : 'Payment Method(s) & Amounts'}
-                          </label>
-                          {receptionPaymentSplits.map((split, i) => (
-                            <div key={i} className="flex items-center gap-2">
-                              <Select value={split.method} onValueChange={v => setReceptionPaymentSplits(prev => prev.map((s, j) => j === i ? { ...s, method: v } : s))}>
-                                <SelectTrigger className="w-32 sm:w-44 shrink-0">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="cash">💵 Cash</SelectItem>
-                                  <SelectItem value="mobile_money">📱 Mobile Money</SelectItem>
-                                  <SelectItem value="card">💳 Card</SelectItem>
-                                </SelectContent>
-                              </Select>
-                              <div className="relative flex-1">
-                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-sm">
-                                  {getCurrencySymbol(currency)}
-                                </span>
-                                <Input
-                                  type="number"
-                                  min="0"
-                                  step="1"
-                                  value={split.amount || ''}
-                                  onChange={e => {
-                                    const val = parseFloat(e.target.value) || 0
-                                    setReceptionPaymentSplits(prev => prev.map((s, j) => j === i ? { ...s, amount: val } : s))
-                                  }}
-                                  className="pl-8"
-                                />
-                              </div>
-                              {receptionPaymentSplits.length > 1 && (
-                                <button
-                                  type="button"
-                                  onClick={() => setReceptionPaymentSplits(prev => prev.filter((_, j) => j !== i))}
-                                  className="text-destructive hover:text-destructive/80 p-1 rounded hover:bg-destructive/10 transition-colors shrink-0"
-                                >
-                                  <XIcon className="w-4 h-4" />
-                                </button>
-                              )}
-                            </div>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => setReceptionPaymentSplits(prev => [...prev, { method: 'cash', amount: 0 }])}
-                            className="flex items-center gap-1.5 text-xs text-primary hover:underline"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                            Add another payment method
-                          </button>
-                          <div className="flex justify-between text-sm pt-2 border-t">
-                            <span className="text-muted-foreground">Amount Paid:</span>
-                            <span className="font-semibold text-green-700">
-                              {formatCurrencySync(receptionPaymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0), currency)}
-                            </span>
-                          </div>
-                          {receptionPaymentType === 'part' && (
-                            <div className="flex justify-between text-sm">
-                              <span className="text-muted-foreground">Remaining Balance:</span>
-                              <span className="font-semibold text-amber-600">
-                                {formatCurrencySync(Math.max(0, cartTotal - receptionPaymentSplits.reduce((s, p) => s + (Number(p.amount) || 0), 0)), currency)}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
+                    <BookingPaymentFields
+                      type={receptionPaymentType}
+                      rows={receptionPaymentSplits}
+                      due={cartTotal}
+                      currency={currency}
+                      disabled={loading}
+                      onChange={(type, rows) => { setReceptionPaymentType(type); setReceptionPaymentSplits(rows) }}
+                    />
                   ) : (
                     <div>
                       <label className="block text-sm font-medium mb-3">Payment Method</label>

@@ -1,3 +1,4 @@
+import { PaymentMethodPicker } from '@/components/PaymentRows'
 import { useState, useEffect } from 'react'
 import { format } from 'date-fns'
 import {
@@ -52,7 +53,7 @@ export function LogSaleDialog({ open, onOpenChange, staffId, staffName, onSucces
   const sym = getCurrencySymbol(currency)
   const [lines, setLines] = useState<SaleLine[]>([])
   const [draft, setDraft] = useState<SaleLine>(newLine())
-  const [paymentMethod, setPaymentMethod] = useState<StandaloneSale['paymentMethod']>('cash')
+  const [paymentMethod, setPaymentMethod] = useState<StandaloneSale['paymentMethod'] | ''>('')
   const [notes, setNotes] = useState('')
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([])
   const [saving, setSaving] = useState(false)
@@ -68,7 +69,7 @@ export function LogSaleDialog({ open, onOpenChange, staffId, staffName, onSucces
   const reset = () => {
     setLines([])
     setDraft(newLine())
-    setPaymentMethod('cash')
+    setPaymentMethod('')
     setNotes('')
   }
 
@@ -108,6 +109,7 @@ export function LogSaleDialog({ open, onOpenChange, staffId, staffName, onSucces
     const toSave = draft.description.trim() ? [...lines, draft] : lines
     if (toSave.length === 0) { toast.error('Add at least one item'); return }
     for (const l of toSave) if (!validateLine(l)) return
+    if (!paymentMethod) { toast.error('Tap how the customer paid.'); return }
 
     // Refuse rather than record a sale against nobody: standalone_sales stores
     // staff_id as an empty string when it is missing, which is money the
@@ -262,15 +264,8 @@ export function LogSaleDialog({ open, onOpenChange, staffId, staffName, onSucces
 
           {/* Shared payment method */}
           <div className="space-y-1.5">
-            <Label>Payment Method</Label>
-            <Select value={paymentMethod} onValueChange={(v) => setPaymentMethod(v as StandaloneSale['paymentMethod'])}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="cash">💵 Cash</SelectItem>
-                <SelectItem value="mobile_money">📱 Mobile Money</SelectItem>
-                <SelectItem value="card">💳 Card</SelectItem>
-              </SelectContent>
-            </Select>
+            <Label>How did the customer pay?</Label>
+            <PaymentMethodPicker value={paymentMethod} onChange={(v) => setPaymentMethod(v as StandaloneSale['paymentMethod'])} disabled={saving} />
           </div>
 
           {/* Notes */}

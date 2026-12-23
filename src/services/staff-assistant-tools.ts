@@ -276,6 +276,12 @@ function resolvePeriod(period?: string): { from: Date; to: Date; start: string; 
 // checkInGuest / checkOutGuest resolvers (hook-executed by ActionCard)
 // ---------------------------------------------------------------------------
 
+/** Money is never recorded without a method staff named. */
+function unclearPayment(args: any): { ok: false; error: string } | null {
+  if (!(Number(args.amountCollected) > 0) || ['cash', 'mobile_money', 'card'].includes(args.paymentMethod)) return null
+  return { ok: false, error: 'How did the guest pay: cash, mobile money or card? Tell me and I will try again.' }
+}
+
 export async function resolveCheckInTarget(args: any): Promise<
   | { booking: any; room: any; guest: any; paymentMethod: string; checkInAmount: number; discountAmount?: number; discountReason?: string }
   | ToolResult
@@ -286,11 +292,13 @@ export async function resolveCheckInTarget(args: any): Promise<
   if (booking.status === 'checked-in') {
     return { ok: false, error: `${guest?.name || 'This guest'} is already checked in.` }
   }
+  const unclear = unclearPayment(args)
+  if (unclear) return unclear
   return {
     booking,
     room,
     guest,
-    paymentMethod: args.paymentMethod || 'cash',
+    paymentMethod: args.paymentMethod || 'not_paid',
     checkInAmount: Number(args.amountCollected) || 0,
     discountAmount: args.discountAmount ? Number(args.discountAmount) : undefined,
     discountReason: args.discountReason,
@@ -428,6 +436,8 @@ function requireGuestEmail(email: string | undefined): ToolResult | null {
 async function toolCreateBooking(args: any, staffCtx: StaffCtx): Promise<ToolResult> {
   const emailError = requireGuestEmail(args.guestEmail)
   if (emailError) return emailError
+  const unclear = unclearPayment(args)
+  if (unclear) return unclear
 
   const roomResult = await resolveRoom(args.roomNumberOrType, args.checkIn, args.checkOut)
   if ('ok' in roomResult) return roomResult

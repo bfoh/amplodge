@@ -10,6 +10,7 @@ import { db } from '@/lib/db'
 import { startOfWeek, endOfWeek, format, subWeeks, addDays, parseISO } from 'date-fns'
 import { effectiveRoomPrice, roomPriceAfterDiscount } from './booking-payment-service'
 import { allocateByWeight, toCents } from '@/lib/money'
+import { splitAcrossRooms } from '@/lib/payment-rows'
 import { isOnBill, parseExtensionPayments } from '@/lib/charge-payments'
 import type { StandaloneSale } from '@/types'
 import { CHARGE_CATEGORIES } from './booking-charges-service'
@@ -381,6 +382,7 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
     const billCollected = settledBill ? Math.max(0, billExtras) : atDesk
       ? Math.min(Math.max(0, billExtras), Number(atDesk.amount) || 0, erased ? Infinity : Math.max(0, toCents(taken - price)))
       : 0
+    let roomPart: PaymentEvent | null = null
     if (billCollected > 0) {
       const owed = onBill.filter((x) => x.due > 0)
       const methods = (atDesk?.splits?.length ? atDesk.splits : [{ method: atDesk?.method || fallbackMethod, amount: 1 }])
@@ -389,11 +391,19 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
         || resolve(b.checkOutBy || b.check_out_by, b.checkOutByName || b.check_out_by_name)
         || resolve(b.checkInBy || b.check_in_by, b.checkInByName || b.check_in_by_name)
         || resolve(b.createdBy || b.created_by, b.createdByName || b.created_by_name)
-      allocateByWeight(owed.map((x) => x.due), billCollected).forEach((amount, i) => {
+      const perExtra = allocateByWeight(owed.map((x) => x.due), billCollected)
+      const forRoom = toCents((Number(atDesk?.amount) || 0) - billCollected)
+      const paid = toCents(methods.reduce((sum, m) => sum + m.amount, 0))
+      // One payment for the room and the extras, cut up once, so each method
+      // still adds up to what was handed over.
+      const exact = !!atDesk?.splits?.length && !settledBill && !erased && forRoom >= 0 && paid === toCents(atDesk.amount)
+      const cut = exact
+        ? splitAcrossRooms(methods, [...perExtra, forRoom])
+        : perExtra.map((amount) => allocateByWeight(methods.map((m) => m.amount), amount).map((v, k) => ({ method: methods[k].method, amount: v })))
+      if (exact && atDesk) roomPart = { ...atDesk, amount: forRoom, splits: cut[perExtra.length] }
+      perExtra.forEach((amount, i) => {
         const byMethod: Record<string, number> = {}
-        allocateByWeight(methods.map((m) => m.amount), amount).forEach((v, k) => {
-          if (v > 0 && methods[k].method) byMethod[methods[k].method] = toCents((byMethod[methods[k].method] || 0) + v)
-        })
+        for (const x of cut[i]) if (x.amount > 0 && x.method) byMethod[x.method] = toCents((byMethod[x.method] || 0) + x.amount)
         entries.push({
           kind: 'charge', bookingId: b.id, owner: collector, day: hotelDay(atDesk?.paidAt) || leftOn,
           amount, byMethod, category: owed[i].c.category || 'other', source: owed[i].c,
@@ -403,7 +413,7 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
 
     const undated = stayed ? hotelDay(b.checkIn || b.check_in) : hotelDay(b.createdAt || b.created_at)
     const shares = allocateRoomRevenue({
-      events: events.map((e) => ({
+      events: events.map((e) => (roomPart && e === atDesk ? roomPart : e)).map((e) => ({
         ...e,
         method: normalizePaymentMethod(e.method),
         splits: e.splits?.map((x) => ({ method: normalizePaymentMethod(x.method), amount: Number(x.amount) || 0 })),
@@ -416,7 +426,7 @@ function indexRevenue(shared: StaffRevenueSharedData): RevenueIndex {
       fallbackMethod,
       legacyPaid,
       legacyStatus,
-      chargesTotal: extrasTotal,
+      chargesTotal: roomPart ? toCents(extrasTotal - billCollected) : extrasTotal,
       balanceRecorded,
       erasedSince: erased ? String(b.createdAt || b.created_at || '') : undefined,
     })

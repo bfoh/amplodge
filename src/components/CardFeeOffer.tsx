@@ -1,10 +1,10 @@
+import { PaymentMethodPicker } from '@/components/PaymentRows'
 import { useEffect, useState } from 'react'
 import { CheckCircle2, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useCurrency } from '@/hooks/use-currency'
 import { formatCurrencySync } from '@/lib/utils'
-import { CHARGE_METHODS, chargeCardFee, loadKeyCardSettings, type ChargeMethod } from '@/services/key-card-stay'
+import { chargeCardFee, loadKeyCardSettings, type ChargeMethod } from '@/services/key-card-stay'
 
 /**
  * Offers the hotel's key card fee (Settings → Door locks) for cards a guest kept or
@@ -19,7 +19,7 @@ export function CardFeeOffer({ bookingId, why, cards, stillStaying }: {
 }) {
   const { currency } = useCurrency()
   const [fee, setFee] = useState<number | null>(null)
-  const [method, setMethod] = useState<ChargeMethod>(stillStaying ? 'pay_later' : 'cash')
+  const [method, setMethod] = useState<ChargeMethod | ''>('')
   const [state, setState] = useState<'offer' | 'saving' | 'charged' | 'skipped'>('offer')
   const [error, setError] = useState<string | null>(null)
   const [charged, setCharged] = useState(0)
@@ -41,6 +41,7 @@ export function CardFeeOffer({ bookingId, why, cards, stillStaying }: {
   }
 
   async function charge() {
+    if (!method) return
     setState('saving')
     setError(null)
     try {
@@ -53,7 +54,6 @@ export function CardFeeOffer({ bookingId, why, cards, stillStaying }: {
     }
   }
 
-  const methods = CHARGE_METHODS.filter((m) => stillStaying || m.value !== 'pay_later')
   return (
     <div className="space-y-2 rounded-lg border p-3 text-sm">
       <p>
@@ -62,13 +62,13 @@ export function CardFeeOffer({ bookingId, why, cards, stillStaying }: {
           : `${owed === 1 ? 'A lost card' : `${owed} lost cards`}`}: charge the card fee of {formatCurrencySync(fee * owed, currency)}?
       </p>
       <div className="flex flex-wrap items-center gap-2">
-        <Select value={method} onValueChange={(v) => setMethod(v as ChargeMethod)}>
-          <SelectTrigger className="h-9 w-48" aria-label="How the fee is paid"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            {methods.map((m) => <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>)}
-          </SelectContent>
-        </Select>
-        <Button size="sm" disabled={state === 'saving'} onClick={() => void charge()}>
+        <PaymentMethodPicker
+          value={method}
+          onChange={(v) => setMethod(v as ChargeMethod)}
+          unpaid={stillStaying ? { value: 'pay_later', label: 'On the bill' } : undefined}
+          disabled={state === 'saving'}
+        />
+        <Button size="sm" disabled={state === 'saving' || !method} onClick={() => void charge()}>
           {state === 'saving' && <Loader2 className="mr-1 h-4 w-4 animate-spin" />}Add the charge
         </Button>
         <Button size="sm" variant="ghost" disabled={state === 'saving'} onClick={() => setState('skipped')}>No charge</Button>

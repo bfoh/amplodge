@@ -346,7 +346,7 @@ class BookingChargesService {
             const updated = await db.bookingCharges.update(chargeId, {
                 ...rest,
                 notes: data.notes !== undefined ? (data.notes || null) : ex.notes,
-                paymentMethod: data.paymentMethod || ex.paymentMethod || 'cash',
+                paymentMethod: data.paymentMethod || ex.paymentMethod || 'pay_later',
                 amount,
                 updatedAt: new Date().toISOString()
             })

@@ -1,3 +1,4 @@
+import { PaymentMethodPicker } from '@/components/PaymentRows'
 import { useState, useEffect } from 'react'
 import { format } from 'date-fns'
 import {
@@ -133,7 +134,7 @@ export function GuestChargesDialog({
             return
         }
         if (!paymentMethod) {
-            toast.error('Has the guest paid? Choose how, or Pay Later.')
+            toast.error('Has the guest paid? Tap how, or Not yet.')
             return
         }
 
@@ -192,7 +193,7 @@ export function GuestChargesDialog({
             ? [...cart, { id: 'current', inventoryId: inventoryId || undefined, description: description.trim(), category, quantity, unitPrice }]
             : cart
         if (staged.length === 0) { toast.error('Add at least one item'); return }
-        if (!paymentMethod) { toast.error('Has the guest paid? Choose how, or Pay Later.'); return }
+        if (!paymentMethod) { toast.error('Has the guest paid? Tap how, or Not yet.'); return }
 
         setSubmitting(true)
         const bookingId = booking.remoteId || booking.id
@@ -228,6 +229,10 @@ export function GuestChargesDialog({
     }
 
     const handleEditCharge = async (chargeId: string) => {
+        if (!paymentMethod) {
+            toast.error('Has the guest paid? Tap how, or Not yet.')
+            return
+        }
         setSubmitting(true)
         try {
             // Pass the already-loaded charge row so updateCharge doesn't re-fetch
@@ -274,7 +279,7 @@ export function GuestChargesDialog({
         setCategory(charge.category)
         setQuantity(charge.quantity)
         setUnitPrice(charge.unitPrice)
-        setPaymentMethod((charge.paymentMethod as 'cash' | 'mobile_money' | 'card' | 'pay_later') || 'cash')
+        setPaymentMethod((charge.paymentMethod as 'cash' | 'mobile_money' | 'card' | 'pay_later') || '')
         setNotes(charge.notes || '')
         setInventoryId((charge as any).inventoryId || '')
         setEditingChargeId(charge.id)
@@ -430,17 +435,12 @@ export function GuestChargesDialog({
 
                                         <div>
                                             <Label>Has the guest paid?</Label>
-                                            <Select value={paymentMethod} onValueChange={(v) => setPaymentMethod(v as 'cash' | 'mobile_money' | 'card' | 'pay_later')}>
-                                                <SelectTrigger>
-                                                    <SelectValue placeholder="Choose one" />
-                                                </SelectTrigger>
-                                                <SelectContent>
-                                                    <SelectItem value="cash">💵 Paid now: Cash</SelectItem>
-                                                    <SelectItem value="mobile_money">📱 Paid now: Mobile Money</SelectItem>
-                                                    <SelectItem value="card">💳 Paid now: Card</SelectItem>
-                                                    <SelectItem value="pay_later">⏳ Pay Later (add to folio)</SelectItem>
-                                                </SelectContent>
-                                            </Select>
+                                            <PaymentMethodPicker
+                                                value={paymentMethod}
+                                                onChange={(v) => setPaymentMethod(v as 'cash' | 'mobile_money' | 'card' | 'pay_later')}
+                                                unpaid={{ value: 'pay_later', label: 'Not yet' }}
+                                                disabled={submitting}
+                                            />
                                         </div>
 
                                         <div>
