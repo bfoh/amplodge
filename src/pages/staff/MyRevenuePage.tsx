@@ -4,14 +4,14 @@
  * Visible to all authenticated staff. Data scoped to the current user only.
  */
 
+import { CashCountPill, CashCountResult, SubmitWeekDialog } from '@/components/CashCount'
+import { readCount } from '@/lib/cash-count'
 import { CollectedByMethod } from '@/components/CollectedByMethod'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useEffect, useState, useCallback } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { Textarea } from '@/components/ui/textarea'
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import {
   Collapsible,
@@ -27,7 +27,6 @@ import {
   getOrCreateWeekReport,
   getStaffAllReports,
   fetchBookingsForStaffWeek,
-  submitWeekReport,
   CHARGE_CATEGORIES,
   type WeeklyRevenueReport,
   type WeekBounds,
@@ -182,10 +181,13 @@ function BookingRow({ b }: { b: BookingSummary }) {
 function PastWeekRow({
   report,
   staffId,
+  onSubmit,
 }: {
   report: WeeklyRevenueReport
   staffId: string
+  onSubmit: () => void
 }) {
+  const { notes, count } = readCount(report.notes)
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<StaffWeekResult | null>(null)
   const [loadingBookings, setLoadingBookings] = useState(false)
@@ -218,9 +220,10 @@ function PastWeekRow({
             type="button"
             className="w-full flex items-center justify-between px-4 py-3 hover:bg-muted/50 transition-colors text-left"
           >
-            <div className="flex items-center gap-4 flex-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 flex-1 min-w-0">
               <span className="font-medium text-sm">{report.weekStart} → {report.weekEnd}</span>
               <StatusBadge status={report.status as WeeklyRevenueReport['status']} />
+              {count && <CashCountPill count={count} />}
             </div>
             <div className="flex items-center gap-6 flex-shrink-0">
               <span className="text-sm text-muted-foreground">{report.bookingCount} booking{report.bookingCount !== 1 ? 's' : ''}</span>
@@ -236,10 +239,14 @@ function PastWeekRow({
                 <span className="font-semibold">Admin feedback: </span>{report.adminNotes}
               </div>
             )}
-            {report.notes && (
+            {notes && (
               <div className="mb-3 p-3 bg-blue-50 border border-blue-200 rounded-md text-sm text-blue-800">
-                <span className="font-semibold">Your notes: </span>{report.notes}
+                <span className="font-semibold">Your notes: </span>{notes}
               </div>
+            )}
+            {count && <div className="mb-3"><CashCountResult count={count} now={result?.collectedByMethod} /></div>}
+            {report.status === 'draft' && grandRevenue !== 0 && (
+              <Button size="sm" className="mb-3 gap-2" onClick={onSubmit}><Send className="w-4 h-4" /> Count and submit this week</Button>
             )}
             {loadingBookings ? (
               <div className="flex items-center gap-2 py-4 text-muted-foreground text-sm">
@@ -449,20 +456,28 @@ export function MyRevenuePage() {
   const [currentWeekOpen, setCurrentWeekOpen] = useState(false)
   const [loadingCurrentBookings, setLoadingCurrentBookings] = useState(false)
 
-  // Submit dialog
-  const [submitOpen, setSubmitOpen] = useState(false)
-  const [submitNotes, setSubmitNotes] = useState('')
-  const [submitting, setSubmitting] = useState(false)
+  // The week being counted and submitted
+  const [submitTarget, setSubmitTarget] = useState<WeeklyRevenueReport | null>(null)
 
   // Log Sale dialog
 
   const load = useCallback(async (uid: string, name: string) => {
     setLoading(true)
     try {
-      const [report, history] = await Promise.all([
+      const lastWeek = getPastWeeksBounds(2)[1]
+      const [report, earlier, lastResult] = await Promise.all([
         getOrCreateWeekReport(uid, name, currentWeek),
         getStaffAllReports(uid),
+        fetchBookingsForStaffWeek(uid, lastWeek.weekStart, lastWeek.weekEnd),
       ])
+      // The week that just ended is usually counted on the Monday, so it must be
+      // there to submit even if they never opened this page during it.
+      let history = earlier
+      const last = history.find((r) => r.weekStart === lastWeek.weekStart)
+      if (lastResult.grandRevenue !== 0 && (!last || last.status === 'draft')) {
+        await getOrCreateWeekReport(uid, name, lastWeek)
+        history = await getStaffAllReports(uid)
+      }
       setCurrentReport(report)
       // Filter history to exclude the current week (shown separately)
       setPastReports(history.filter((r) => r.weekStart !== currentWeek.weekStart))
@@ -518,20 +533,10 @@ export function MyRevenuePage() {
     if (v && !currentResult) loadCurrentData()
   }
 
-  const handleSubmit = async () => {
-    if (!currentReport) return
-    setSubmitting(true)
-    try {
-      await submitWeekReport(currentReport.id, submitNotes)
-      setCurrentReport((prev) => prev ? { ...prev, status: 'submitted', notes: submitNotes, submittedAt: new Date().toISOString() } : prev)
-      setSubmitOpen(false)
-      setSubmitNotes('')
-      toast.success('Weekly report submitted successfully!')
-    } catch (err) {
-      toast.error('Failed to submit report')
-    } finally {
-      setSubmitting(false)
-    }
+  const handleSubmitted = (saved: WeeklyRevenueReport) => {
+    setSubmitTarget(null)
+    setCurrentReport((prev) => (prev?.id === saved.id ? saved : prev))
+    setPastReports((prev) => prev.map((r) => (r.id === saved.id ? saved : r)))
   }
 
   const handleDeleteSale = async (sale: StandaloneSale) => {
@@ -582,6 +587,8 @@ export function MyRevenuePage() {
   const addRevenue = currentResult?.additionalRevenue ?? 0
   const salesRevenue = currentResult?.standaloneSalesRevenue ?? 0
   const grandRevenue = currentResult?.grandRevenue ?? roomRevenue
+  const currentCount = readCount(currentReport?.notes).count
+  const lastUnsent = pastReports.find((r) => r.weekStart === getPastWeeksBounds(2)[1].weekStart && r.status === 'draft' && r.totalRevenue !== 0)
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -599,6 +606,13 @@ export function MyRevenuePage() {
           </p>
         </div>
       </div>
+
+      {lastUnsent && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <p className="text-sm font-medium text-amber-900">Last week ({lastUnsent.weekStart} to {lastUnsent.weekEnd}) is not submitted yet.</p>
+          <Button size="sm" className="gap-2" onClick={() => setSubmitTarget(lastUnsent)}><Send className="w-4 h-4" /> Count and submit last week</Button>
+        </div>
+      )}
 
       {/* Current week card */}
       <Card className="border-2 border-primary/20">
@@ -649,6 +663,8 @@ export function MyRevenuePage() {
           {currentResult && (
             <CollectedByMethod byMethod={currentResult.collectedByMethod} total={currentResult.grandRevenue} format={formatGHS} />
           )}
+
+          {currentCount && <CashCountResult count={currentCount} now={currentResult?.collectedByMethod} />}
 
           {/* Status info */}
           {isSubmitted && (
@@ -701,16 +717,16 @@ export function MyRevenuePage() {
           {isDraft && (
             <div className="pt-2 border-t">
               <Button
-                onClick={() => setSubmitOpen(true)}
-                disabled={!currentReport || currentReport.bookingCount === 0}
+                onClick={() => setSubmitTarget(currentReport)}
+                disabled={!currentReport || grandRevenue === 0}
                 className="gap-2"
               >
                 <Send className="w-4 h-4" />
-                Submit Weekly Report
+                Count and Submit Week
               </Button>
-              {currentReport?.bookingCount === 0 && (
+              {grandRevenue === 0 && (
                 <p className="text-xs text-muted-foreground mt-1">
-                  You haven't created any bookings this week yet.
+                  You haven't taken any money this week yet.
                 </p>
               )}
             </div>
@@ -726,7 +742,7 @@ export function MyRevenuePage() {
           </h3>
           <div className="space-y-2">
             {pastReports.map((r) => (
-              <PastWeekRow key={r.id} report={r} staffId={userId} />
+              <PastWeekRow key={r.id} report={r} staffId={userId} onSubmit={() => setSubmitTarget(r)} />
             ))}
           </div>
         </div>
@@ -738,46 +754,16 @@ export function MyRevenuePage() {
         </div>
       )}
 
-      {/* Submit dialog */}
-      <Dialog open={submitOpen} onOpenChange={setSubmitOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Submit Weekly Report</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 py-2">
-            <div className="bg-muted/40 rounded-lg p-4 space-y-1">
-              <p className="text-sm font-medium">Week: <span className="font-normal">{currentWeek.label}</span></p>
-              <p className="text-sm font-medium">Room Revenue: <span className="font-normal text-blue-700">{formatGHS(roomRevenue)}</span></p>
-              {addRevenue > 0 && <p className="text-sm font-medium">Additional Charges: <span className="font-normal text-orange-600">{formatGHS(addRevenue)}</span></p>}
-              {salesRevenue > 0 && <p className="text-sm font-medium">Standalone Sales: <span className="font-normal text-purple-600">{formatGHS(salesRevenue)}</span></p>}
-              <p className="text-sm font-medium">Grand Total: <span className="font-normal text-emerald-700 font-semibold">{formatGHS(grandRevenue)}</span></p>
-              <p className="text-sm font-medium">Bookings: <span className="font-normal">{currentReport?.bookingCount ?? 0}</span></p>
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-sm font-medium">Notes (optional)</label>
-              <Textarea
-                placeholder="Add any notes about this week's performance…"
-                value={submitNotes}
-                onChange={(e) => setSubmitNotes(e.target.value)}
-                rows={3}
-              />
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Once submitted, this report will be locked and sent to your admin for review.
-            </p>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setSubmitOpen(false)} disabled={submitting}>
-              Cancel
-            </Button>
-            <Button onClick={handleSubmit} disabled={submitting} className="gap-2">
-              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              Submit Report
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
+      {submitTarget && (
+        <SubmitWeekDialog
+          key={submitTarget.id}
+          report={submitTarget}
+          staffId={userId}
+          weekOver={submitTarget.weekEnd < currentWeek.weekStart}
+          onClose={() => setSubmitTarget(null)}
+          onSubmitted={handleSubmitted}
+        />
+      )}
     </div>
   )
 }

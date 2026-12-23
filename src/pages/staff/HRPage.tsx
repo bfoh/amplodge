@@ -1,3 +1,5 @@
+import { CashCountPill, CashCountResult } from '@/components/CashCount'
+import { readCount } from '@/lib/cash-count'
 import { CollectedByMethod } from '@/components/CollectedByMethod'
 import { BrandLoader } from '@/components/BrandLoader'
 import { useState, useEffect, useCallback, useRef } from 'react'
@@ -2157,6 +2159,7 @@ function StaffRevenueRow({
   onReview: (r: WeeklyRevenueReport) => void
 }) {
   const [open, setOpen] = useState(false)
+  const { notes, count } = readCount(report.notes)
 
   const handleOpen = (v: boolean) => { setOpen(v) }
 
@@ -2180,8 +2183,12 @@ function StaffRevenueRow({
               <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center flex-shrink-0">
                 <span className="text-xs font-bold text-primary">{report.staffName.charAt(0).toUpperCase()}</span>
               </div>
-              <span className="font-medium text-sm truncate">{report.staffName}</span>
-              <RevStatusBadge status={report.status} />
+              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="font-medium text-sm truncate">{report.staffName}</span>
+                <RevStatusBadge status={report.status} />
+                {count ? <CashCountPill count={count} />
+                  : report.status === 'submitted' && <span className="text-xs text-muted-foreground">No count given</span>}
+              </div>
             </div>
             <div className="flex items-center gap-4 flex-shrink-0">
               <span className="text-xs text-muted-foreground hidden sm:block">{displayCount} booking{displayCount !== 1 ? 's' : ''}</span>
@@ -2202,12 +2209,13 @@ function StaffRevenueRow({
         </CollapsibleTrigger>
         <CollapsibleContent>
           <div className="border-t px-4 py-3 bg-muted/20 space-y-3">
-            {report.notes && (
-              <p className="text-xs text-muted-foreground"><span className="font-medium">Staff notes:</span> {report.notes}</p>
+            {notes && (
+              <p className="text-xs text-muted-foreground"><span className="font-medium">Staff notes:</span> {notes}</p>
             )}
             {report.adminNotes && (
               <p className="text-xs text-green-700 bg-green-50 rounded px-2 py-1"><span className="font-medium">Admin feedback:</span> {report.adminNotes}</p>
             )}
+            {count && <CashCountResult count={count} now={result?.collectedByMethod} />}
             {!result ? (
               <div className="flex items-center gap-2 py-3 text-muted-foreground text-xs"><Loader2 className="w-3 h-3 animate-spin" /> Preparing details…</div>
             ) : (() => {
@@ -2495,6 +2503,7 @@ function RevenueReportTab() {
     }
   }
   const totalBookings = allUniqueBookingIds.size
+  const reviewCount = readCount(reviewTarget?.notes)
   const submittedCount = reports.filter((r) => r.status === 'submitted' || r.status === 'reviewed').length
 
   return (
@@ -2581,8 +2590,9 @@ function RevenueReportTab() {
                 <p><span className="font-medium">Week:</span> {reviewTarget.weekStart} → {reviewTarget.weekEnd}</p>
                 <p><span className="font-medium">Revenue:</span> {formatGHS(reviewTarget.totalRevenue)}</p>
                 <p><span className="font-medium">Bookings:</span> {reviewTarget.bookingCount}</p>
-                {reviewTarget.notes && <p><span className="font-medium">Staff notes:</span> {reviewTarget.notes}</p>}
+                {reviewCount.notes && <p><span className="font-medium">Staff notes:</span> {reviewCount.notes}</p>}
               </div>
+              {reviewCount.count && <CashCountResult count={reviewCount.count} now={weekResults[reviewTarget.id]?.collectedByMethod} />}
               <div className="space-y-1.5">
                 <Label>Feedback (optional)</Label>
                 <Textarea

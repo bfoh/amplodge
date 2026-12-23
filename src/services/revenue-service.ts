@@ -1038,7 +1038,9 @@ export async function getOrCreateWeekReport(
       updatedAt: now,
     }
     try {
-      await db.hr_weekly_revenue.update(existing.id, updated)
+      // Only the figures: writing the whole row back could undo a submission
+      // made since it was read.
+      await db.hr_weekly_revenue.update(existing.id, { staffName, totalRevenue, bookingCount, bookingIds, updatedAt: now })
     } catch (e) {
       console.warn('[getOrCreateWeekReport] update failed:', e)
     }
@@ -1074,10 +1076,11 @@ export async function getOrCreateWeekReport(
 /**
  * Staff submits their weekly report (locks it from further auto-recalculation).
  */
-export async function submitWeekReport(reportId: string, notes: string): Promise<void> {
+export async function submitWeekReport(reportId: string, notes: string, totalRevenue: number): Promise<void> {
   await db.hr_weekly_revenue.update(reportId, {
     status: 'submitted',
     notes,
+    totalRevenue,
     submittedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   })
